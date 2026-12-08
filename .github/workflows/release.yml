@@ -1,0 +1,81 @@
+name: Build and Release Plugins
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Package (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ amd64, arm64 ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run unit tests
+        run: go test -count=1 ./...
+
+      - name: Build and package plugins (${{ matrix.arch }})
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p bin dist
+          LDFLAGS="-s -w"
+
+          # Host-native binary for --print-manifest
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-host ./plugins/openlist
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-host ./plugins/pan115
+
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-plugin ./plugins/openlist
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-plugin ./plugins/pan115
+
+          ./bin/openlist-host --print-manifest > dist/manifest.json
+          OL_VER="$(jq -r '.version' dist/manifest.json)"
+          cp bin/openlist-plugin dist/openlist-plugin
+          tar -czf "dist/yijie-openlist-bridge-${OL_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json openlist-plugin
+          rm -f dist/manifest.json dist/openlist-plugin
+
+          ./bin/pan115-host --print-manifest > dist/manifest.json
+          P115_VER="$(jq -r '.version' dist/manifest.json)"
+          cp bin/pan115-plugin dist/pan115-plugin
+          tar -czf "dist/yijie-pan115-storage-${P115_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json pan115-plugin
+          rm -f dist/manifest.json dist/pan115-plugin
+
+      - name: Upload packaged plugins
+        uses: actions/upload-artifact@v4
+        with:
+          name: yijie-plugins-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.tar.gz
+          generate_release_notes: true

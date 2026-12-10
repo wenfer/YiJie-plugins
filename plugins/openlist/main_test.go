@@ -19,7 +19,7 @@ func TestOpenListManifestAndHealthCache(t *testing.T) {
 	if err := pluginv2.ValidateManifest(m); err != nil {
 		t.Fatalf("manifest invalid: %v", err)
 	}
-	if m.ID != "openlist-bridge" || m.Version != "2.0.0" || m.ContractVersion != pluginv2.ContractVersion {
+	if m.ID != "openlist-bridge" || m.Version == "" || m.Version != pluginVersion || m.ContractVersion != pluginv2.ContractVersion {
 		t.Fatalf("unexpected manifest identity: %+v", m)
 	}
 

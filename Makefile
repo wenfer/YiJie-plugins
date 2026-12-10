@@ -1,6 +1,7 @@
-.PHONY: all build cross-build test package-openlist package-pan115 package-qbittorrent package-transmission package-aria2 package-all clean
+.PHONY: all build cross-build test vet package-openlist package-pan115 package-qbittorrent package-transmission package-aria2 package-all clean
 
-LDFLAGS := -s -w
+VERSION ?= $(shell TZ=Asia/Shanghai date +%g.%V).1
+LDFLAGS := -s -w -X main.pluginVersion=$(VERSION)
 
 all: package-all
 
@@ -26,56 +27,59 @@ cross-build:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin-linux-arm64 ./plugins/aria2
 
 test:
-	go test -count=1 ./...
+	go test -race -count=1 ./...
+
+vet:
+	go vet ./...
 
 package-openlist:
 	@mkdir -p dist bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin ./plugins/openlist
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin-arm64 ./plugins/openlist
-	go run ./plugins/openlist --print-manifest > dist/manifest.json
-	tar -czf dist/yijie-openlist-bridge-2.0.0-linux-amd64.tar.gz -C dist manifest.json -C ../bin openlist-plugin
+	go run -ldflags "$(LDFLAGS)" ./plugins/openlist --print-manifest > dist/manifest.json
+	tar -czf dist/yijie-openlist-bridge-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin openlist-plugin
 	cp bin/openlist-plugin-arm64 dist/openlist-plugin
-	tar -czf dist/yijie-openlist-bridge-2.0.0-linux-arm64.tar.gz -C dist manifest.json openlist-plugin
+	tar -czf dist/yijie-openlist-bridge-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json openlist-plugin
 	rm -f dist/manifest.json dist/openlist-plugin
 
 package-pan115:
 	@mkdir -p dist bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin ./plugins/pan115
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin-arm64 ./plugins/pan115
-	go run ./plugins/pan115 --print-manifest > dist/manifest.json
-	tar -czf dist/yijie-pan115-storage-2.0.0-linux-amd64.tar.gz -C dist manifest.json -C ../bin pan115-plugin
+	go run -ldflags "$(LDFLAGS)" ./plugins/pan115 --print-manifest > dist/manifest.json
+	tar -czf dist/yijie-pan115-storage-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin pan115-plugin
 	cp bin/pan115-plugin-arm64 dist/pan115-plugin
-	tar -czf dist/yijie-pan115-storage-2.0.0-linux-arm64.tar.gz -C dist manifest.json pan115-plugin
+	tar -czf dist/yijie-pan115-storage-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json pan115-plugin
 	rm -f dist/manifest.json dist/pan115-plugin
 
 package-qbittorrent:
 	@mkdir -p dist bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin ./plugins/qbittorrent
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin-arm64 ./plugins/qbittorrent
-	go run ./plugins/qbittorrent --print-manifest > dist/manifest.json
-	tar -czf dist/yijie-qbittorrent-transfer-2.0.0-linux-amd64.tar.gz -C dist manifest.json -C ../bin qbittorrent-plugin
+	go run -ldflags "$(LDFLAGS)" ./plugins/qbittorrent --print-manifest > dist/manifest.json
+	tar -czf dist/yijie-qbittorrent-transfer-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin qbittorrent-plugin
 	cp bin/qbittorrent-plugin-arm64 dist/qbittorrent-plugin
-	tar -czf dist/yijie-qbittorrent-transfer-2.0.0-linux-arm64.tar.gz -C dist manifest.json qbittorrent-plugin
+	tar -czf dist/yijie-qbittorrent-transfer-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json qbittorrent-plugin
 	rm -f dist/manifest.json dist/qbittorrent-plugin
 
 package-transmission:
 	@mkdir -p dist bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin ./plugins/transmission
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin-arm64 ./plugins/transmission
-	go run ./plugins/transmission --print-manifest > dist/manifest.json
-	tar -czf dist/yijie-transmission-transfer-2.0.0-linux-amd64.tar.gz -C dist manifest.json -C ../bin transmission-plugin
+	go run -ldflags "$(LDFLAGS)" ./plugins/transmission --print-manifest > dist/manifest.json
+	tar -czf dist/yijie-transmission-transfer-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin transmission-plugin
 	cp bin/transmission-plugin-arm64 dist/transmission-plugin
-	tar -czf dist/yijie-transmission-transfer-2.0.0-linux-arm64.tar.gz -C dist manifest.json transmission-plugin
+	tar -czf dist/yijie-transmission-transfer-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json transmission-plugin
 	rm -f dist/manifest.json dist/transmission-plugin
 
 package-aria2:
 	@mkdir -p dist bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin ./plugins/aria2
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin-arm64 ./plugins/aria2
-	go run ./plugins/aria2 --print-manifest > dist/manifest.json
-	tar -czf dist/yijie-aria2-transfer-2.0.0-linux-amd64.tar.gz -C dist manifest.json -C ../bin aria2-plugin
+	go run -ldflags "$(LDFLAGS)" ./plugins/aria2 --print-manifest > dist/manifest.json
+	tar -czf dist/yijie-aria2-transfer-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin aria2-plugin
 	cp bin/aria2-plugin-arm64 dist/aria2-plugin
-	tar -czf dist/yijie-aria2-transfer-2.0.0-linux-arm64.tar.gz -C dist manifest.json aria2-plugin
+	tar -czf dist/yijie-aria2-transfer-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json aria2-plugin
 	rm -f dist/manifest.json dist/aria2-plugin
 
 package-all: package-openlist package-pan115 package-qbittorrent package-transmission package-aria2

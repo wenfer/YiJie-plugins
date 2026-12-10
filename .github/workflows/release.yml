@@ -3,15 +3,70 @@ name: Build and Release Plugins
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
   workflow_dispatch:
+    inputs:
+      build_number:
+        description: '可选：覆盖本周构建版本号（默认自动按 YY.WW.N 递增）'
+        required: false
+        type: string
+
+concurrency:
+  group: release-plugins-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    name: Compute YY.WW.N Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.calc.outputs.version }}
+    steps:
+      - name: Calculate YY.WW.build version
+        id: calc
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BUILD_NUM: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          # YY（ISO 两位年份）.WW（两位周数，按 Asia/Shanghai 时区）
+          YY_WW="$(TZ=Asia/Shanghai date +%g.%V)"
+
+          if [ -n "${INPUT_BUILD_NUM}" ]; then
+            if ! printf '%s' "${INPUT_BUILD_NUM}" | grep -Eq '^[0-9]+$'; then
+              echo "::error::build_number 必须为非负整数，当前值: ${INPUT_BUILD_NUM}"
+              exit 1
+            fi
+            NEXT_NUM="${INPUT_BUILD_NUM}"
+          else
+            RESP_FILE="$(mktemp)"
+            MAX_NUM=0
+            if gh api "repos/${GITHUB_REPOSITORY}/tags?per_page=100" > "${RESP_FILE}" 2>/dev/null; then
+              MAX_NUM="$(jq -r --arg prefix "${YY_WW}." '
+                [.[].name?
+                 | ltrimstr("v")
+                 | select(startswith($prefix))
+                 | ltrimstr($prefix)
+                 | select(test("^[0-9]+$"))
+                 | tonumber]
+                | max // 0
+              ' "${RESP_FILE}")"
+            else
+              echo "::warning::未能查询仓库历史标签，从 1 开始计算本周版本号"
+            fi
+            rm -f "${RESP_FILE}"
+            NEXT_NUM=$((MAX_NUM + 1))
+          fi
+
+          VERSION="${YY_WW}.${NEXT_NUM}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Computed plugins version=${VERSION}"
+
   build:
     name: Build & Package (${{ matrix.arch }})
+    needs: version
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -34,10 +89,11 @@ jobs:
       - name: Build and package plugins (${{ matrix.arch }})
         env:
           TARGET_ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p bin dist
-          LDFLAGS="-s -w"
+          LDFLAGS="-s -w -X main.pluginVersion=${VERSION}"
 
           # Host-native binary for --print-manifest
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-host ./plugins/openlist
@@ -52,35 +108,18 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-plugin ./plugins/transmission
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-plugin ./plugins/aria2
 
-          ./bin/openlist-host --print-manifest > dist/manifest.json
-          OL_VER="$(jq -r '.version' dist/manifest.json)"
-          cp bin/openlist-plugin dist/openlist-plugin
-          tar -czf "dist/yijie-openlist-bridge-${OL_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json openlist-plugin
-          rm -f dist/manifest.json dist/openlist-plugin
-
-          ./bin/pan115-host --print-manifest > dist/manifest.json
-          P115_VER="$(jq -r '.version' dist/manifest.json)"
-          cp bin/pan115-plugin dist/pan115-plugin
-          tar -czf "dist/yijie-pan115-storage-${P115_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json pan115-plugin
-          rm -f dist/manifest.json dist/pan115-plugin
-
-          ./bin/qbittorrent-host --print-manifest > dist/manifest.json
-          QB_VER="$(jq -r '.version' dist/manifest.json)"
-          cp bin/qbittorrent-plugin dist/qbittorrent-plugin
-          tar -czf "dist/yijie-qbittorrent-transfer-${QB_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json qbittorrent-plugin
-          rm -f dist/manifest.json dist/qbittorrent-plugin
-
-          ./bin/transmission-host --print-manifest > dist/manifest.json
-          TR_VER="$(jq -r '.version' dist/manifest.json)"
-          cp bin/transmission-plugin dist/transmission-plugin
-          tar -czf "dist/yijie-transmission-transfer-${TR_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json transmission-plugin
-          rm -f dist/manifest.json dist/transmission-plugin
-
-          ./bin/aria2-host --print-manifest > dist/manifest.json
-          A2_VER="$(jq -r '.version' dist/manifest.json)"
-          cp bin/aria2-plugin dist/aria2-plugin
-          tar -czf "dist/yijie-aria2-transfer-${A2_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json aria2-plugin
-          rm -f dist/manifest.json dist/aria2-plugin
+          for spec in \
+            "openlist:openlist-bridge:openlist-plugin" \
+            "pan115:pan115-storage:pan115-plugin" \
+            "qbittorrent:qbittorrent-transfer:qbittorrent-plugin" \
+            "transmission:transmission-transfer:transmission-plugin" \
+            "aria2:aria2-transfer:aria2-plugin"; do
+            IFS=':' read -r mod pkg_id bin_name <<< "$spec"
+            "./bin/${mod}-host" --print-manifest > dist/manifest.json
+            cp "bin/${bin_name}" "dist/${bin_name}"
+            tar -czf "dist/yijie-${pkg_id}-${VERSION}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json "${bin_name}"
+            rm -f dist/manifest.json "dist/${bin_name}"
+          done
 
       - name: Upload packaged plugins
         uses: actions/upload-artifact@v4
@@ -90,8 +129,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ version, build ]
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
@@ -108,6 +147,9 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.version.outputs.version }}
+          name: ${{ needs.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
           files: |
             artifacts/*.tar.gz
             artifacts/SHA256SUMS.txt

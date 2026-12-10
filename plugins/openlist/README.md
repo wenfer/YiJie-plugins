@@ -1,7 +1,7 @@
 # OpenList 网盘桥接插件 (`openlist-bridge`)
 
 - **插件 ID**：`openlist-bridge`
-- **版本**：`2.0.0`（`yijie.plugin.v2`）
+- **发布版本**：跟随仓库 `YY.WW.N`（契约 `yijie.plugin.v2`）
 - **能力槽位**：`storage`
 
 ## 配置项

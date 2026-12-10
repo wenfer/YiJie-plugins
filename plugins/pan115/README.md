@@ -1,7 +1,7 @@
 # 115 网盘插件 (`pan115-storage`)
 
 - **插件 ID**：`pan115-storage`
-- **版本**：`2.0.0`（`yijie.plugin.v2`）
+- **发布版本**：跟随仓库 `YY.WW.N`（契约 `yijie.plugin.v2`）
 - **能力槽位**：`storage`、`transfer`、`auth.qrcode`
 - **支持协议**：`magnet`、`ed2k`、`http`、`https`、`ftp`、`thunder`
 

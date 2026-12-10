@@ -2,7 +2,7 @@
 
 [YiJie](https://github.com/wenfer/YiJie) 媒体服务端的官方插件仓库与 `yijie.plugin.v2` Go SDK。所有插件均基于正交能力槽位构建，通过 Unix Domain Socket JSON-gRPC 与主服务通信，并在 Linux 5 层 OS 沙箱及出站代理白名单约束下运行。
 
-## 官方插件列表（v2.0.0）
+## 官方插件列表（`YY.WW.N` 同步发版，契约 `yijie.plugin.v2`）
 
 | 插件 | ID | 能力槽位 | 支持协议 | 说明 | 文档 |
 |---|---|---|---|---|---|

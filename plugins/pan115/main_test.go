@@ -210,7 +210,7 @@ func TestManifestValidation(t *testing.T) {
 	if m.ContractVersion != pluginv2.ContractVersion {
 		t.Fatalf("unexpected contract_version: %s", m.ContractVersion)
 	}
-	if m.Version != "2.0.0" {
+	if m.Version == "" || m.Version != pluginVersion {
 		t.Fatalf("unexpected version: %s", m.Version)
 	}
 	if !pluginv2.HasCapability(m.Capabilities, pluginv2.CapabilityStorage) ||

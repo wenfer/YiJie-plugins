@@ -30,17 +30,19 @@ import (
 
 const (
 	pluginIDQB       = "qbittorrent-transfer"
-	pluginVersionQB  = "2.0.0"
 	healthCacheOK    = 2 * time.Minute
 	healthCacheError = 15 * time.Second
 	maxHTTPBodyBytes = 4 * 1024 * 1024
 )
 
+// pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
+var pluginVersion = "dev"
+
 func qbittorrentManifest() pluginv2.Manifest {
 	return pluginv2.Manifest{
 		ID:              pluginIDQB,
 		Name:            "qBittorrent 下载器",
-		Version:         pluginVersionQB,
+		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "qbittorrent-plugin",
 		Description:     "连接 qBittorrent WebUI v2，将磁力链接、种子与下载链接接入待入库并回传本地产物路径",

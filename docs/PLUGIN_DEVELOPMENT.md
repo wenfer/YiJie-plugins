@@ -164,10 +164,10 @@ go vet ./...
 
 ### 5.2 打包格式要求
 YiJie 管理端上传的 `.tar.gz` 压缩包根目录须直接包含两项：
-1. `manifest.json`（可通过 `./<entrypoint> --print-manifest > manifest.json` 生成）
+1. `manifest.json`（可通过 `-ldflags "-s -w -X main.pluginVersion=<YY.WW.N>"` 注入版本号后，运行 `./<entrypoint> --print-manifest > manifest.json` 生成）
 2. 与 `manifest.json` 中 `entrypoint` 同名的静态可执行 Linux 二进制（`CGO_ENABLED=0 GOOS=linux`）
 
-本仓库根目录 `Makefile` 已提供一键构建与打包目标：
+本仓库统一采用与 YiJie 主仓一致的 `YY.WW.N` 周构建版本号规范，根目录 `Makefile` 与 CI 已集成 `-ldflags` 注入与一键打包目标：
 ```bash
 make package-all    # 生成 linux/amd64 与 linux/arm64 全部插件包到 dist/
 make test           # 运行全仓单元与 gRPC 集成测试

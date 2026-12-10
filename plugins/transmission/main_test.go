@@ -23,7 +23,7 @@ func TestTransmissionManifestAndHealthCache(t *testing.T) {
 	if err := pluginv2.ValidateManifest(m); err != nil {
 		t.Fatalf("manifest invalid: %v", err)
 	}
-	if m.ID != "transmission-transfer" || m.Version != "2.0.0" || m.ContractVersion != pluginv2.ContractVersion {
+	if m.ID != "transmission-transfer" || m.Version == "" || m.Version != pluginVersion || m.ContractVersion != pluginv2.ContractVersion {
 		t.Fatalf("unexpected manifest: %+v", m)
 	}
 

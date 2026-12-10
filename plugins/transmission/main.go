@@ -25,17 +25,19 @@ import (
 
 const (
 	pluginIDTR       = "transmission-transfer"
-	pluginVersionTR  = "2.0.0"
 	healthCacheOK    = 2 * time.Minute
 	healthCacheError = 15 * time.Second
 	maxRPCBodyBytes  = 4 * 1024 * 1024
 )
 
+// pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
+var pluginVersion = "dev"
+
 func transmissionManifest() pluginv2.Manifest {
 	return pluginv2.Manifest{
 		ID:              pluginIDTR,
 		Name:            "Transmission 下载器",
-		Version:         pluginVersionTR,
+		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "transmission-plugin",
 		Description:     "连接 Transmission RPC，将磁力链接、种子与下载链接接入待入库并回传本地产物路径",

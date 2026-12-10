@@ -24,18 +24,20 @@ import (
 
 const (
 	pluginIDOpenList   = "openlist-bridge"
-	pluginVersionOL    = "2.0.0"
 	healthCacheOK      = 2 * time.Minute
 	healthCacheError   = 15 * time.Second
 	maxHTTPBodyBytes   = 8 * 1024 * 1024
 	defaultOpenListTTL = 300
 )
 
+// pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
+var pluginVersion = "dev"
+
 func openlistManifest() pluginv2.Manifest {
 	return pluginv2.Manifest{
 		ID:              pluginIDOpenList,
 		Name:            "OpenList 网盘桥接",
-		Version:         pluginVersionOL,
+		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "openlist-plugin",
 		Description:     "连接用户自建的 OpenList 实例，提供目录浏览、增量变更枚举与直链/中转播放解析",

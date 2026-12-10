@@ -27,7 +27,6 @@ import (
 
 const (
 	pluginIDPan115   = "pan115-storage"
-	pluginVersionV2  = "2.0.0"
 	defaultUA        = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 115Browser/27.0.5.7"
 	healthCheckTTL   = 5 * time.Minute
 	degradedCheckTTL = 30 * time.Second
@@ -39,11 +38,14 @@ const (
 	maxTransferFiles = 200
 )
 
+// pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
+var pluginVersion = "dev"
+
 func pan115Manifest() pluginv2.Manifest {
 	return pluginv2.Manifest{
 		ID:              pluginIDPan115,
 		Name:            "115 网盘",
-		Version:         pluginVersionV2,
+		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "pan115-plugin",
 		Description:     "提供 115 网盘扫码登录、目录浏览、直链解析与离线下载",

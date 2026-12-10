@@ -1,7 +1,7 @@
 # Aria2 下载器插件 (`aria2-transfer`)
 
 - **插件 ID**：`aria2-transfer`
-- **版本**：`2.0.0`（`yijie.plugin.v2`）
+- **发布版本**：跟随仓库 `YY.WW.N`（契约 `yijie.plugin.v2`）
 - **能力槽位**：`transfer`
 - **支持协议**：`magnet`、`torrent+base64`、`http`、`https`
 

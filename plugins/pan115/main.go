@@ -1,117 +1,232 @@
-//go:build linux
-
 package main
 
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
-	"net/http"
+	"mime"
+	"net/url"
 	"os"
 	"path"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/SheltonZhu/115driver/pkg/driver"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-	"github.com/wenfer/YiJie-plugins/sdk/plugin"
+	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
-var pan115Manifest = plugin.Manifest{
-	ID:              "pan115-storage",
-	Name:            "115网盘插件",
-	Version:         "0.2.0",
-	ContractVersion: "1.2",
-	Entrypoint:      "pan115-plugin",
-	Description:     "基于 115driver 的 115 网盘示例插件：支持扫码自动登录、L1 目录浏览/STRM生成与直链播放，以及 L2 网盘搜索、离线下载与任务状态查询。",
-	Capabilities: []string{
-		"L1.ListDir",
-		"L1.GetPlayURL",
-		"L2.Search",
-		"L2.AddOffline",
-		"L2.TaskStatus",
-		"Auth.QRCode",
-	},
-	ConfigSchema: []plugin.ConfigField{
-		{
-			Key:         "cookie",
-			Label:       "115 登录 Cookie",
-			Type:        "secret",
-			Required:    true,
-			AuthMethod:  "qrcode",
-			Description: "支持点击右侧「扫码自动获取」，或手动填写包含 UID/CID/SEID/KID 的 Cookie",
+const (
+	pluginIDPan115   = "pan115-storage"
+	pluginVersionV2  = "2.0.0"
+	defaultUA        = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 115Browser/27.0.5.7"
+	healthCheckTTL   = 5 * time.Minute
+	degradedCheckTTL = 30 * time.Second
+	cidCacheTTL      = 5 * time.Minute
+	qrSessionTTL     = 10 * time.Minute
+	rateLimitCoolSec = int64(60)
+	maxWatchDepth    = 16
+	maxTransferDepth = 4
+	maxTransferFiles = 200
+)
+
+func pan115Manifest() pluginv2.Manifest {
+	return pluginv2.Manifest{
+		ID:              pluginIDPan115,
+		Name:            "115 网盘",
+		Version:         pluginVersionV2,
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "pan115-plugin",
+		Description:     "提供 115 网盘扫码登录、目录浏览、直链解析与离线下载",
+		Capabilities: []string{
+			pluginv2.CapabilityStorage,
+			pluginv2.CapabilityTransfer,
+			pluginv2.CapabilityQRAuth,
 		},
-		{
-			Key:         "root_path",
-			Label:       "默认根目录",
-			Type:        "remote_dir",
-			Required:    false,
-			Default:     "/",
-			Description: "默认云端根目录路径（/ 表示网盘根目录）",
+		TransferSchemes: []string{"magnet", "ed2k", "http", "https", "ftp", "thunder"},
+		ConfigSchema: []pluginv2.ConfigField{
+			{
+				Key:         "cookie",
+				Label:       "登录 Cookie",
+				Type:        "secret",
+				Required:    false,
+				AuthMethod:  "qrcode",
+				Description: "扫码登录后自动保存，也可手动填写 UID/CID/SEID/KID",
+			},
+			{
+				Key:         "root_cid",
+				Label:       "根目录 CID",
+				Type:        "string",
+				Required:    false,
+				Default:     "0",
+				Description: "浏览与虚拟挂载的起始目录 ID，0 表示网盘根目录",
+			},
+			{
+				Key:         "offline_dir_cid",
+				Label:       "离线保存目录 CID",
+				Type:        "string",
+				Required:    false,
+				Default:     "0",
+				Description: "离线任务默认保存目录 ID，留空或 0 表示使用账号默认目录",
+			},
+			{
+				Key:         "user_agent",
+				Label:       "请求 User-Agent",
+				Type:        "string",
+				Required:    false,
+				Default:     defaultUA,
+				Description: "获取直链和拉流时使用的 User-Agent",
+			},
+			{
+				Key:         "mode",
+				Label:       "默认交付模式",
+				Type:        "select",
+				Required:    false,
+				Default:     pluginv2.DeliveryModeProxy,
+				Options:     []string{pluginv2.DeliveryModeProxy, pluginv2.DeliveryModeRedirect},
+				Description: "proxy（推荐，由服务端携带请求头拉流）或 redirect",
+			},
+			{
+				Key:         "qr_app",
+				Label:       "扫码登录端类型",
+				Type:        "select",
+				Required:    false,
+				Default:     string(driver.LoginAppWeb),
+				Options:     []string{"web", "tv", "android", "ios", "qandroid", "alipaymini", "wechatmini"},
+				Description: "web、tv、android、ios、qandroid、alipaymini、wechatmini",
+			},
 		},
-		{
-			Key:         "offline_dir",
-			Label:       "离线默认目录",
-			Type:        "remote_dir",
-			Required:    false,
-			Default:     "/",
-			Description: "离线下载默认保存目录（未单独指定目录时使用）",
+		Permissions: pluginv2.Permissions{
+			NetworkDomains: []string{
+				"115.com",
+				"*.115.com",
+				"115cdn.com",
+				"*.115cdn.com",
+				"*.115cdn.net",
+			},
+			ResourceLimits: &pluginv2.ResourceLimits{
+				MaxMemoryMB:  256,
+				MaxCPUMilli:  500,
+				MaxOpenFiles: 256,
+				MaxPids:      64,
+			},
 		},
-		{
-			Key:         "user_agent",
-			Label:       "User-Agent",
-			Type:        "string",
-			Required:    false,
-			Default:     driver.UA115Browser,
-			Description: "请求 API 与直链播放使用的 User-Agent",
+		Sandbox: &pluginv2.SandboxMeta{
+			RequireOutboundProxy: true,
 		},
-		{
-			Key:         "mode",
-			Label:       "播放模式",
-			Type:        "select",
-			Required:    false,
-			Default:     "proxy",
-			Options:     []string{"proxy", "redirect"},
-			Description: "proxy：服务端代理并透传 User-Agent（推荐）；redirect：302 重定向",
-		},
-		{
-			Key:         "ttl_sec",
-			Label:       "直链缓存秒数",
-			Type:        "number",
-			Required:    false,
-			Default:     "300",
-			Description: "直链缓存参考有效秒数（最小 30）",
-		},
-	},
-	Permissions: plugin.Permissions{
-		NetworkDomains: []string{
-			"*.115.com",
-			"115.com",
-			"*.115cdn.com",
-			"115cdn.com",
-			"*.115cdn.net",
-		},
-	},
-	Sandbox: &plugin.SandboxMeta{
-		RequireOutboundProxy: true,
-	},
+	}
 }
 
-type pan115Client interface {
+// pan115Backend isolates 115driver operations so unit tests can mock all network calls.
+type pan115Backend interface {
 	CookieCheck() error
-	DirName2CID(dir string) (*driver.APIGetDirIDResp, error)
-	ListPage(dirID string, offset, limit int64, opts ...driver.ListOption) (*[]driver.File, error)
+	DirName2CID(dir string) (string, error)
+	List(cid string) ([]driver.File, error)
 	GetFile(fileID string) (*driver.File, error)
 	DownloadWithUA(pickCode, ua string) (*driver.DownloadInfo, error)
-	Search(opts *driver.SearchOption) (*driver.SearchResult, error)
-	AddOfflineTaskURIs(uris []string, saveDirID string, opts ...driver.OfflineOption) ([]string, error)
+	AddOfflineTaskURIs(uris []string, saveDirID string) ([]string, error)
 	ListOfflineTask(page int64) (driver.OfflineTaskResp, error)
+	DeleteOfflineTasks(hashes []string, deleteFiles bool) error
 	QRCodeStart() (*driver.QRCodeSession, error)
 	QRCodeStatus(s *driver.QRCodeSession) (*driver.QRCodeStatus, error)
 	QRCodeLoginWithApp(s *driver.QRCodeSession, app driver.LoginApp) (*driver.Credential, error)
+}
+
+type driverBackend struct {
+	cli *driver.Pan115Client
+}
+
+func newDriverBackend(cookie, ua string) (pan115Backend, error) {
+	httpCli := pluginv2.HTTPClientWithPermissions(pan115Manifest().Permissions, 30*time.Second)
+	cli := driver.New()
+	cli.SetHttpClient(httpCli)
+	if strings.TrimSpace(ua) == "" {
+		ua = defaultUA
+	}
+	cli.SetUserAgent(ua)
+
+	if strings.TrimSpace(cookie) != "" {
+		cr := &driver.Credential{}
+		if err := cr.FromCookie(cookie); err != nil {
+			return nil, fmt.Errorf("解析 115 Cookie 失败（需包含 UID/CID/SEID）: %w", err)
+		}
+		cli.ImportCredential(cr)
+		if parts := strings.SplitN(strings.TrimSpace(cr.UID), "_", 2); len(parts) > 0 {
+			if uid, err := strconv.ParseInt(parts[0], 10, 64); err == nil && uid > 0 {
+				cli.UserID = uid
+			}
+		}
+	}
+	return &driverBackend{cli: cli}, nil
+}
+
+func (d *driverBackend) CookieCheck() error {
+	return d.cli.CookieCheck()
+}
+
+func (d *driverBackend) DirName2CID(dir string) (string, error) {
+	resp, err := d.cli.DirName2CID(dir)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(resp.CategoryID)), nil
+}
+
+func (d *driverBackend) List(cid string) ([]driver.File, error) {
+	files, err := d.cli.ListWithLimit(cid, driver.MaxDirPageLimit)
+	if err != nil {
+		return nil, err
+	}
+	if files == nil {
+		return nil, nil
+	}
+	return *files, nil
+}
+
+func (d *driverBackend) GetFile(fileID string) (*driver.File, error) {
+	return d.cli.GetFile(fileID)
+}
+
+func (d *driverBackend) DownloadWithUA(pickCode, ua string) (*driver.DownloadInfo, error) {
+	return d.cli.DownloadWithUA(pickCode, ua)
+}
+
+func (d *driverBackend) AddOfflineTaskURIs(uris []string, saveDirID string) ([]string, error) {
+	return d.cli.AddOfflineTaskURIs(uris, saveDirID)
+}
+
+func (d *driverBackend) ListOfflineTask(page int64) (driver.OfflineTaskResp, error) {
+	return d.cli.ListOfflineTask(page)
+}
+
+func (d *driverBackend) DeleteOfflineTasks(hashes []string, deleteFiles bool) error {
+	return d.cli.DeleteOfflineTasks(hashes, deleteFiles)
+}
+
+func (d *driverBackend) QRCodeStart() (*driver.QRCodeSession, error) {
+	return d.cli.QRCodeStart()
+}
+
+func (d *driverBackend) QRCodeStatus(s *driver.QRCodeSession) (*driver.QRCodeStatus, error) {
+	return d.cli.QRCodeStatus(s)
+}
+
+func (d *driverBackend) QRCodeLoginWithApp(s *driver.QRCodeSession, app driver.LoginApp) (*driver.Credential, error) {
+	return d.cli.QRCodeLoginWithApp(s, app)
+}
+
+type cidCacheEntry struct {
+	cid       string
+	expiresAt time.Time
 }
 
 type qrSessionEntry struct {
@@ -121,488 +236,1411 @@ type qrSessionEntry struct {
 	createdAt time.Time
 }
 
-type pan115Adapter struct {
-	mu            sync.RWMutex
-	cookie        string
-	rootPath      string
-	offlineDir    string
-	userAgent     string
-	mode          string
-	ttlSec        int64
-	client        pan115Client
-	qrSessions    map[string]qrSessionEntry
-	httpFactory   func(timeout ...time.Duration) *http.Client
-	clientFactory func(httpCli *http.Client, ua string, cr *driver.Credential) pan115Client
+type watchCursorState struct {
+	rootPath  string
+	pending   []pluginv2.StorageChange
+	createdAt time.Time
 }
 
-func newPan115Adapter() *pan115Adapter {
-	return &pan115Adapter{
-		rootPath:    "/",
-		offlineDir:  "/",
-		userAgent:   driver.UA115Browser,
-		mode:        "proxy",
-		ttlSec:      300,
-		qrSessions:  make(map[string]qrSessionEntry),
-		httpFactory: plugin.HTTPClient,
+type transferRecord struct {
+	WorkID           string
+	TargetProviderID string
+	TargetDir        string
+	Title            string
+	SubmittedAt      time.Time
+	Canceled         bool
+}
+
+type healthCacheState struct {
+	message   string
+	expiresAt time.Time
+}
+
+type pan115Plugin struct {
+	mu                 sync.RWMutex
+	cookie             string
+	rootCID            string
+	offlineDirCID      string
+	userAgent          string
+	mode               string
+	qrApp              driver.LoginApp
+	backend            pan115Backend
+	backendFactory     func(cookie, ua string) (pan115Backend, error)
+	nowFunc            func() time.Time
+	cidCache           map[string]cidCacheEntry
+	dirCIDs            map[string]string
+	listedDirs         map[string][]pluginv2.StorageEntry
+	watchCursors       map[string]watchCursorState
+	cursorSeq          uint64
+	qrSessions         map[string]qrSessionEntry
+	transfers          map[string]*transferRecord
+	healthCache        healthCacheState
+	rateLimitResetUnix int64
+}
+
+func newPan115Plugin() *pan115Plugin {
+	return &pan115Plugin{
+		rootCID:        "0",
+		offlineDirCID:  "0",
+		userAgent:      defaultUA,
+		mode:           pluginv2.DeliveryModeProxy,
+		qrApp:          driver.LoginAppWeb,
+		backendFactory: newDriverBackend,
+		nowFunc:        time.Now,
+		cidCache:       make(map[string]cidCacheEntry),
+		dirCIDs:        make(map[string]string),
+		listedDirs:     make(map[string][]pluginv2.StorageEntry),
+		watchCursors:   make(map[string]watchCursorState),
+		qrSessions:     make(map[string]qrSessionEntry),
+		transfers:      make(map[string]*transferRecord),
 	}
 }
 
-func (a *pan115Adapter) Configure(_ context.Context, cfg map[string]string) error {
+func (p *pan115Plugin) now() time.Time {
+	if p.nowFunc != nil {
+		return p.nowFunc()
+	}
+	return time.Now()
+}
+
+func (p *pan115Plugin) Configure(_ context.Context, cfg map[string]string) error {
 	cookie := strings.TrimSpace(cfg["cookie"])
 
-	rootPath := cleanLogicalPath(cfg["root_path"])
-	offlineDir := strings.TrimSpace(cfg["offline_dir"])
-	if offlineDir == "" {
-		offlineDir = rootPath
-	} else {
-		offlineDir = cleanLogicalPath(offlineDir)
+	rootCID := strings.TrimSpace(cfg["root_cid"])
+	if rootCID == "" {
+		rootCID = "0"
+	}
+
+	offlineDirCID := strings.TrimSpace(cfg["offline_dir_cid"])
+	if offlineDirCID == "" {
+		offlineDirCID = "0"
 	}
 
 	ua := strings.TrimSpace(cfg["user_agent"])
 	if ua == "" {
-		ua = driver.UA115Browser
+		ua = defaultUA
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(cfg["mode"]))
-	if mode != "redirect" {
-		mode = "proxy"
+	if mode != pluginv2.DeliveryModeRedirect {
+		mode = pluginv2.DeliveryModeProxy
 	}
 
-	ttlSec := int64(300)
-	if rawTTL := strings.TrimSpace(cfg["ttl_sec"]); rawTTL != "" {
-		if parsed, err := strconv.ParseInt(rawTTL, 10, 64); err == nil && parsed > 0 {
-			ttlSec = parsed
-		}
-	}
-	if ttlSec < 30 {
-		ttlSec = 30
-	}
+	qrApp := normalizeQRLoginApp(cfg["qr_app"])
 
-	var cli pan115Client
+	var built pan115Backend
 	if cookie != "" {
-		built, err := a.buildClient(cookie, ua)
+		var err error
+		built, err = p.backendFactory(cookie, ua)
 		if err != nil {
-			return err
+			return status.Errorf(codes.InvalidArgument, "%v", err)
 		}
-		cli = built
 	}
 
-	a.mu.Lock()
-	a.cookie = cookie
-	a.rootPath = rootPath
-	a.offlineDir = offlineDir
-	a.userAgent = ua
-	a.mode = mode
-	a.ttlSec = ttlSec
-	a.client = cli
-	a.mu.Unlock()
+	p.mu.Lock()
+	cookieChanged := cookie != p.cookie
+	p.cookie = cookie
+	p.rootCID = rootCID
+	p.offlineDirCID = offlineDirCID
+	p.userAgent = ua
+	p.mode = mode
+	p.qrApp = qrApp
+	p.backend = built
+	p.cidCache = make(map[string]cidCacheEntry)
+	p.dirCIDs = make(map[string]string)
+	p.listedDirs = make(map[string][]pluginv2.StorageEntry)
+	p.watchCursors = make(map[string]watchCursorState)
+	p.healthCache = healthCacheState{}
+	if cookieChanged {
+		p.rateLimitResetUnix = 0
+	}
+	p.mu.Unlock()
 	return nil
 }
 
-func (a *pan115Adapter) newDriverClient(ua string, cr *driver.Credential) pan115Client {
-	factory := a.httpFactory
-	if factory == nil {
-		factory = plugin.HTTPClient
-	}
-	httpCli := factory(30 * time.Second)
-	if a.clientFactory != nil {
-		return a.clientFactory(httpCli, ua, cr)
+func (p *pan115Plugin) Health(_ context.Context) (*pluginv2.HealthResponse, error) {
+	now := p.now()
+	nowUnix := now.Unix()
+
+	p.mu.RLock()
+	cookie := p.cookie
+	backend := p.backend
+	resetUnix := p.rateLimitResetUnix
+	cached := p.healthCache
+	p.mu.RUnlock()
+
+	// Unauthenticated plugins MUST stay healthy so YiJie keeps the process alive for QR login.
+	if cookie == "" || backend == nil {
+		return &pluginv2.HealthResponse{
+			Healthy: true,
+			Message: "awaiting_auth",
+		}, nil
 	}
 
-	cli := driver.New(driver.WithClient(httpCli), driver.UA(ua))
-	if cr != nil {
-		cli.ImportCredential(cr)
-		if parts := strings.SplitN(strings.TrimSpace(cr.UID), "_", 2); len(parts) > 0 {
-			if uid, err := strconv.ParseInt(parts[0], 10, 64); err == nil && uid > 0 {
-				cli.UserID = uid
-			}
+	if resetUnix > nowUnix {
+		return &pluginv2.HealthResponse{
+			Healthy:            true,
+			Message:            "rate_limited",
+			RateLimitResetUnix: resetUnix,
+		}, nil
+	}
+
+	if cached.message != "" && now.Before(cached.expiresAt) {
+		return &pluginv2.HealthResponse{
+			Healthy: true,
+			Message: cached.message,
+		}, nil
+	}
+
+	err := backend.CookieCheck()
+	if err == nil {
+		p.mu.Lock()
+		p.healthCache = healthCacheState{
+			message:   "ready",
+			expiresAt: now.Add(healthCheckTTL),
+		}
+		p.mu.Unlock()
+		return &pluginv2.HealthResponse{
+			Healthy: true,
+			Message: "ready",
+		}, nil
+	}
+
+	if isRateLimitErr(err) {
+		nextReset := nowUnix + rateLimitCoolSec
+		p.mu.Lock()
+		p.rateLimitResetUnix = nextReset
+		p.healthCache = healthCacheState{}
+		p.mu.Unlock()
+		return &pluginv2.HealthResponse{
+			Healthy:            true,
+			Message:            "rate_limited",
+			RateLimitResetUnix: nextReset,
+		}, nil
+	}
+
+	if isAuthErr(err) {
+		p.mu.Lock()
+		p.healthCache = healthCacheState{
+			message:   "auth_expired",
+			expiresAt: now.Add(healthCheckTTL),
+		}
+		p.mu.Unlock()
+		return &pluginv2.HealthResponse{
+			Healthy: true,
+			Message: "auth_expired",
+		}, nil
+	}
+
+	p.mu.Lock()
+	p.healthCache = healthCacheState{
+		message:   "degraded",
+		expiresAt: now.Add(degradedCheckTTL),
+	}
+	p.mu.Unlock()
+	return &pluginv2.HealthResponse{
+		Healthy: true,
+		Message: "degraded",
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// QRAuthPlugin ("auth.qrcode")
+// -----------------------------------------------------------------------------
+
+func (p *pan115Plugin) QRAuthStart(_ context.Context, req pluginv2.QRAuthStartRequest) (*pluginv2.QRAuthStartResponse, error) {
+	p.mu.RLock()
+	ua := p.userAgent
+	defaultApp := p.qrApp
+	p.mu.RUnlock()
+	if ua == "" {
+		ua = defaultUA
+	}
+
+	backend, err := p.backendFactory("", ua)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "初始化扫码客户端失败: %v", sanitizeErr(err))
+	}
+
+	sess, err := backend.QRCodeStart()
+	if err != nil {
+		return nil, p.classify115Err("获取 115 登录二维码失败", err)
+	}
+	if sess == nil || strings.TrimSpace(sess.UID) == "" {
+		return nil, status.Error(codes.Internal, "获取 115 登录二维码失败: 会话为空")
+	}
+
+	pngBytes, err := sess.QRCode()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "生成 115 二维码图像失败: %v", sanitizeErr(err))
+	}
+	dataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+
+	app := defaultApp
+	if strings.TrimSpace(req.App) != "" {
+		app = normalizeQRLoginApp(req.App)
+	}
+
+	now := p.now()
+	p.mu.Lock()
+	for k, v := range p.qrSessions {
+		if now.Sub(v.createdAt) > qrSessionTTL {
+			delete(p.qrSessions, k)
 		}
 	}
-	return cli
+	p.qrSessions[sess.UID] = qrSessionEntry{
+		session:   sess,
+		app:       app,
+		ua:        ua,
+		createdAt: now,
+	}
+	p.mu.Unlock()
+
+	qrData := dataURI
+	if strings.TrimSpace(sess.QrcodeContent) != "" {
+		qrData = sess.QrcodeContent
+	}
+
+	return &pluginv2.QRAuthStartResponse{
+		SessionID:    sess.UID,
+		QRCodeData:   qrData,
+		QRCodeImage:  dataURI,
+		ExpiresInSec: 300,
+		Message:      "请使用 115 App 扫码登录",
+	}, nil
 }
 
-func (a *pan115Adapter) buildClient(cookie, ua string) (pan115Client, error) {
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiFileList); err != nil {
-		return nil, fmt.Errorf("网络权限校验失败: %w", err)
-	}
-	cr := &driver.Credential{}
-	if err := cr.FromCookie(cookie); err != nil {
-		return nil, fmt.Errorf("解析 115 Cookie 失败（需包含 UID/CID/SEID）: %w", err)
-	}
-	return a.newDriverClient(ua, cr), nil
-}
+func (p *pan115Plugin) QRAuthPoll(_ context.Context, req pluginv2.QRAuthPollRequest) (*pluginv2.QRAuthPollResponse, error) {
+	sid := strings.TrimSpace(req.SessionID)
+	now := p.now()
 
-func (a *pan115Adapter) snapshot() (pan115Client, string, string, string, string, int64, error) {
-	a.mu.RLock()
-	cli := a.client
-	rootPath := a.rootPath
-	offlineDir := a.offlineDir
-	ua := a.userAgent
-	mode := a.mode
-	ttlSec := a.ttlSec
-	a.mu.RUnlock()
-	if cli == nil {
-		return nil, "", "", "", "", 0, fmt.Errorf("尚未配置 115 Cookie，请在插件配置中扫码获取或手动填写")
+	p.mu.RLock()
+	entry, ok := p.qrSessions[sid]
+	p.mu.RUnlock()
+	if !ok || entry.session == nil || now.Sub(entry.createdAt) > qrSessionTTL {
+		if ok {
+			p.mu.Lock()
+			delete(p.qrSessions, sid)
+			p.mu.Unlock()
+		}
+		return &pluginv2.QRAuthPollResponse{
+			State:   pluginv2.QRAuthStateExpired,
+			Message: "二维码已过期，请重新获取",
+		}, nil
 	}
-	return cli, rootPath, offlineDir, ua, mode, ttlSec, nil
-}
 
-func (a *pan115Adapter) Health(_ context.Context) (bool, string) {
-	cli, _, _, _, _, _, err := a.snapshot()
+	backend, err := p.backendFactory("", entry.ua)
 	if err != nil {
-		return false, err.Error()
+		return nil, status.Errorf(codes.Internal, "初始化扫码客户端失败: %v", sanitizeErr(err))
 	}
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiStatusCheck); err != nil {
-		return false, err.Error()
+
+	qrStatus, err := backend.QRCodeStatus(entry.session)
+	if err != nil {
+		if errors.Is(err, driver.ErrQrcodeExpired) {
+			p.mu.Lock()
+			delete(p.qrSessions, sid)
+			p.mu.Unlock()
+			return &pluginv2.QRAuthPollResponse{
+				State:   pluginv2.QRAuthStateExpired,
+				Message: "二维码已过期，请重新获取",
+			}, nil
+		}
+		return nil, p.classify115Err("查询扫码状态失败", err)
 	}
-	if err := cli.CookieCheck(); err != nil {
-		return false, fmt.Sprintf("115 Cookie 校验失败: %v", err)
+
+	switch {
+	case qrStatus.IsAllowed():
+		cr, err := backend.QRCodeLoginWithApp(entry.session, entry.app)
+		if err != nil {
+			return nil, p.classify115Err("换取登录凭据失败", err)
+		}
+		cookieStr := formatCredentialCookie(cr)
+		if cookieStr == "" {
+			return nil, status.Error(codes.Internal, "登录响应未包含有效 Cookie")
+		}
+		authedBackend, err := p.backendFactory(cookieStr, entry.ua)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "初始化已登录客户端失败: %v", sanitizeErr(err))
+		}
+
+		p.mu.Lock()
+		p.cookie = cookieStr
+		p.backend = authedBackend
+		p.rateLimitResetUnix = 0
+		p.healthCache = healthCacheState{
+			message:   "ready",
+			expiresAt: now.Add(healthCheckTTL),
+		}
+		delete(p.qrSessions, sid)
+		p.mu.Unlock()
+
+		return &pluginv2.QRAuthPollResponse{
+			State:   pluginv2.QRAuthStateConfirmed,
+			Message: "登录成功",
+			ConfigUpdates: map[string]string{
+				"cookie": cookieStr,
+			},
+		}, nil
+
+	case qrStatus.IsScanned():
+		return &pluginv2.QRAuthPollResponse{
+			State:   pluginv2.QRAuthStateScanned,
+			Message: "已扫码，请在手机端确认登录",
+		}, nil
+
+	case qrStatus.IsCanceled():
+		p.mu.Lock()
+		delete(p.qrSessions, sid)
+		p.mu.Unlock()
+		return &pluginv2.QRAuthPollResponse{
+			State:   pluginv2.QRAuthStateCanceled,
+			Message: "已取消登录",
+		}, nil
+
+	case qrStatus.IsExpired():
+		p.mu.Lock()
+		delete(p.qrSessions, sid)
+		p.mu.Unlock()
+		return &pluginv2.QRAuthPollResponse{
+			State:   pluginv2.QRAuthStateExpired,
+			Message: "二维码已过期，请重新获取",
+		}, nil
+
+	default:
+		return &pluginv2.QRAuthPollResponse{
+			State:   pluginv2.QRAuthStateWaiting,
+			Message: "等待扫码",
+		}, nil
 	}
-	return true, "ok"
 }
 
-func (a *pan115Adapter) ListDir(_ context.Context, req plugin.ListDirRequest) (*plugin.ListDirResponse, error) {
-	cli, rootPath, _, _, _, _, err := a.snapshot()
+// -----------------------------------------------------------------------------
+// StoragePlugin ("storage")
+// -----------------------------------------------------------------------------
+
+func (p *pan115Plugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
+	backend, rootCID, _, _, err := p.authedSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiFileList); err != nil {
-		return nil, err
+
+	dirPath := normalizeRemotePath(req.Path)
+	cid := strings.TrimSpace(req.RemoteRef)
+	if cid == "" || (strings.TrimSpace(req.Path) != "" && dirPath != "/") {
+		cid, err = p.resolveDirCID(ctx, backend, rootCID, dirPath)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	targetPath := strings.TrimSpace(req.Path)
-	if targetPath == "" {
-		targetPath = rootPath
-	} else if !strings.HasPrefix(targetPath, "/") && !isDigits(targetPath) {
-		targetPath = joinLogicalPath(rootPath, targetPath)
-	}
-	cid, err := resolveDirCID(cli, targetPath)
+	files, err := backend.List(cid)
 	if err != nil {
-		return nil, err
+		return nil, p.classify115Err(fmt.Sprintf("列举目录 %q 失败", dirPath), err)
 	}
 
-	offset := int64(0)
-	if strings.TrimSpace(req.Cursor) != "" {
-		parsed, err := strconv.ParseInt(strings.TrimSpace(req.Cursor), 10, 64)
+	entries := make([]pluginv2.StorageEntry, 0, len(files))
+	now := p.now()
+	p.mu.Lock()
+	p.dirCIDs[dirPath] = cid
+	p.cidCache[dirPath] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
+	for _, f := range files {
+		entry := fileToStorageEntry(dirPath, f)
+		entries = append(entries, entry)
+		if entry.IsDir && entry.RemoteRef != "" {
+			childPath := path.Join(dirPath, entry.Name)
+			p.cidCache[childPath] = cidCacheEntry{cid: entry.RemoteRef, expiresAt: now.Add(cidCacheTTL)}
+			p.dirCIDs[childPath] = entry.RemoteRef
+		}
+	}
+	p.mu.Unlock()
+
+	sortStorageEntries(entries)
+
+	// Store full unpaginated directory snapshot for incremental WatchChanges diffing.
+	snapshotCopy := append([]pluginv2.StorageEntry(nil), entries...)
+	p.mu.Lock()
+	p.listedDirs[dirPath] = snapshotCopy
+	var changeCursor string
+	if strings.TrimSpace(req.Cursor) == "" {
+		changeCursor = p.issueWatchCursorLocked(dirPath, nil)
+	}
+	p.mu.Unlock()
+
+	offset := 0
+	if rawCursor := strings.TrimSpace(req.Cursor); rawCursor != "" {
+		parsed, err := strconv.Atoi(rawCursor)
 		if err != nil || parsed < 0 {
-			return nil, fmt.Errorf("无效的分页 cursor: %q", req.Cursor)
+			return nil, status.Errorf(codes.InvalidArgument, "无效的分页 cursor: %q", req.Cursor)
 		}
 		offset = parsed
 	}
 
-	limit := int64(req.PageSize)
-	if limit <= 0 {
-		limit = 100
+	pageSize := int(req.PageSize)
+	if pageSize <= 0 {
+		pageSize = 200
 	}
-	if limit > 500 {
-		limit = 500
+	if pageSize > 1000 {
+		pageSize = 1000
 	}
 
-	filesPtr, err := cli.ListPage(cid, offset, limit)
+	if offset >= len(entries) {
+		return &pluginv2.ListDirResponse{
+			Entries:      []pluginv2.StorageEntry{},
+			HasMore:      false,
+			ChangeCursor: changeCursor,
+		}, nil
+	}
+
+	end := offset + pageSize
+	hasMore := end < len(entries)
+	if !hasMore {
+		end = len(entries)
+	}
+	nextCursor := ""
+	if hasMore {
+		nextCursor = strconv.Itoa(end)
+	}
+
+	return &pluginv2.ListDirResponse{
+		Entries:      entries[offset:end],
+		NextCursor:   nextCursor,
+		HasMore:      hasMore,
+		ChangeCursor: changeCursor,
+	}, nil
+}
+
+func (p *pan115Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChangesRequest) (*pluginv2.WatchChangesResponse, error) {
+	backend, rootCID, _, _, err := p.authedSnapshot()
 	if err != nil {
-		return nil, fmt.Errorf("列举 115 目录失败 (cid=%s): %w", cid, err)
+		return nil, err
 	}
 
-	entries := make([]plugin.DirEntry, 0)
-	if filesPtr != nil {
-		for _, f := range *filesPtr {
-			entryID := strings.TrimSpace(f.PickCode)
-			if f.IsDirectory || entryID == "" {
-				entryID = strings.TrimSpace(f.FileID)
+	rootPath := normalizeRemotePath(req.RootPath)
+	cursor := strings.TrimSpace(req.Cursor)
+	if cursor == "" {
+		return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+	}
+
+	p.mu.Lock()
+	curState, ok := p.watchCursors[cursor]
+	if !ok || curState.rootPath != rootPath {
+		p.mu.Unlock()
+		return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+	}
+	if len(curState.pending) > 0 {
+		batch, nextCursor, hasMore := p.consumeWatchPendingLocked(rootPath, curState.pending, int(req.Limit))
+		p.mu.Unlock()
+		return &pluginv2.WatchChangesResponse{
+			Changes:    batch,
+			NextCursor: nextCursor,
+			HasMore:    hasMore,
+		}, nil
+	}
+	baseline := p.collectBaselineLocked(rootPath)
+	knownRootCID := p.dirCIDs[rootPath]
+	p.mu.Unlock()
+
+	if knownRootCID == "" {
+		var err error
+		knownRootCID, err = p.resolveDirCID(ctx, backend, rootCID, rootPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	currentDirs, currentFiles, currentCIDs, err := p.crawlTree(ctx, backend, rootPath, knownRootCID, maxWatchDepth)
+	if err != nil {
+		return nil, err
+	}
+
+	now := p.now()
+	nowUnix := now.Unix()
+	changes := make([]pluginv2.StorageChange, 0)
+
+	for ref, cur := range currentFiles {
+		prev, existed := baseline[ref]
+		if !existed || storageEntryChanged(prev, cur) {
+			entryCopy := cur
+			evUnix := cur.ModifiedUnix
+			if evUnix <= 0 {
+				evUnix = nowUnix
 			}
-			modUnix := f.UpdateTime.Unix()
-			if modUnix <= 0 {
-				modUnix = f.CreateTime.Unix()
-			}
-			entries = append(entries, plugin.DirEntry{
-				FileID:       entryID,
-				Name:         f.Name,
-				IsDir:        f.IsDirectory,
-				SizeBytes:    f.Size,
-				ModifiedUnix: modUnix,
+			changes = append(changes, pluginv2.StorageChange{
+				Op:        pluginv2.ChangeOpUpsert,
+				Entry:     &entryCopy,
+				RemoteRef: ref,
+				EventUnix: evUnix,
+			})
+		}
+	}
+	for ref := range baseline {
+		if _, exists := currentFiles[ref]; !exists {
+			changes = append(changes, pluginv2.StorageChange{
+				Op:        pluginv2.ChangeOpDelete,
+				RemoteRef: ref,
+				EventUnix: nowUnix,
 			})
 		}
 	}
 
-	hasMore := int64(len(entries)) == limit
-	nextCursor := ""
-	if hasMore {
-		nextCursor = strconv.FormatInt(offset+int64(len(entries)), 10)
-	}
+	sort.Slice(changes, func(i, j int) bool {
+		if changes[i].Op != changes[j].Op {
+			return changes[i].Op < changes[j].Op
+		}
+		return changes[i].RemoteRef < changes[j].RemoteRef
+	})
 
-	return &plugin.ListDirResponse{
-		Entries:    entries,
+	p.mu.Lock()
+	p.replaceListedSubtreeLocked(rootPath, currentDirs, currentCIDs, now)
+	batch, nextCursor, hasMore := p.consumeWatchPendingLocked(rootPath, changes, int(req.Limit))
+	p.mu.Unlock()
+
+	return &pluginv2.WatchChangesResponse{
+		Changes:    batch,
 		NextCursor: nextCursor,
 		HasMore:    hasMore,
 	}, nil
 }
 
-func (a *pan115Adapter) GetPlayURL(_ context.Context, req plugin.GetPlayURLRequest) (*plugin.GetPlayURLResponse, error) {
-	cli, _, _, ua, mode, ttlSec, err := a.snapshot()
-	if err != nil {
-		return nil, err
-	}
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiDownloadGetUrl); err != nil {
-		return nil, err
-	}
-
-	pickCode, err := resolvePickCode(cli, req.FileID)
+func (p *pan115Plugin) ResolveStream(_ context.Context, req pluginv2.ResolveStreamRequest) (*pluginv2.ResolveStreamResponse, error) {
+	backend, _, ua, defaultMode, err := p.authedSnapshot()
 	if err != nil {
 		return nil, err
 	}
 
-	info, err := cli.DownloadWithUA(pickCode, ua)
-	if err != nil {
-		return nil, fmt.Errorf("获取 115 直链失败 (pickcode=%s): %w", pickCode, err)
+	rawRef := strings.TrimSpace(req.RemoteRef)
+	if rawRef == "" {
+		return nil, status.Error(codes.InvalidArgument, "remote_ref 不能为空")
 	}
-	playURL := strings.TrimSpace(info.Url.Url)
-	if playURL == "" {
-		return nil, fmt.Errorf("115 返回的播放直链为空 (pickcode=%s)", pickCode)
+
+	pickCode, err := p.resolvePickCode(backend, rawRef)
+	if err != nil {
+		return nil, err
+	}
+
+	deliveryMode := defaultMode
+	switch strings.ToLower(strings.TrimSpace(req.PreferredMode)) {
+	case pluginv2.DeliveryModeProxy:
+		deliveryMode = pluginv2.DeliveryModeProxy
+	case pluginv2.DeliveryModeRedirect:
+		deliveryMode = pluginv2.DeliveryModeRedirect
+	}
+
+	info, err := backend.DownloadWithUA(pickCode, ua)
+	if err != nil {
+		return nil, p.classify115Err("获取 115 播放直链失败", err)
+	}
+	if info == nil || strings.TrimSpace(info.Url.Url) == "" {
+		return nil, status.Error(codes.Unavailable, "115 返回的播放直链为空")
 	}
 
 	headers := map[string]string{
 		"User-Agent": ua,
 	}
-	for k, vals := range info.Header {
-		if len(vals) == 0 {
-			continue
-		}
-		if strings.EqualFold(k, "Cookie") || strings.EqualFold(k, "User-Agent") {
-			headers[k] = strings.Join(vals, "; ")
+	if info.Header != nil {
+		if c := strings.TrimSpace(info.Header.Get("Cookie")); c != "" {
+			headers["Cookie"] = c
 		}
 	}
 
-	return &plugin.GetPlayURLResponse{
-		URL:           playURL,
-		ExpiresAtUnix: time.Now().Add(time.Duration(ttlSec) * time.Second).Unix(),
+	nowUnix := p.now().Unix()
+	expiresAt := parseDownloadURLExpiry(info.Url.Url, nowUnix)
+	if expiresAt <= nowUnix {
+		expiresAt = nowUnix + 1800
+	}
+
+	return &pluginv2.ResolveStreamResponse{
+		URL:           strings.TrimSpace(info.Url.Url),
+		ExpiresAtUnix: expiresAt,
 		Headers:       headers,
-		Mode:          mode,
-		Kind:          "original",
+		DeliveryMode:  deliveryMode,
+		StreamKind:    pluginv2.StreamKindOriginal,
+		SizeBytes:     int64(info.FileSize),
+		ContentType:   detectMimeType(info.FileName),
 	}, nil
 }
 
-func (a *pan115Adapter) Search(_ context.Context, req plugin.SearchRequest) (*plugin.SearchResponse, error) {
-	cli, rootPath, _, _, _, _, err := a.snapshot()
+// -----------------------------------------------------------------------------
+// TransferPlugin ("transfer")
+// -----------------------------------------------------------------------------
+
+func (p *pan115Plugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitTransferRequest) (*pluginv2.SubmitTransferResponse, error) {
+	backend, rootCID, _, _, err := p.authedSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiFileSearch); err != nil {
-		return nil, err
+
+	link := strings.TrimSpace(req.ResourceToken)
+	if link == "" {
+		return nil, status.Error(codes.InvalidArgument, "resource_token 不能为空")
 	}
 
-	keyword := strings.TrimSpace(req.Keyword)
-	if keyword == "" {
-		return &plugin.SearchResponse{Items: []plugin.SearchResultItem{}}, nil
-	}
+	p.mu.RLock()
+	offlineDirCID := p.offlineDirCID
+	p.mu.RUnlock()
 
-	cid := "0"
-	if rootPath != "" && rootPath != "/" {
-		resolved, err := resolveDirCID(cli, rootPath)
-		if err != nil {
-			return nil, err
+	saveDirCID := ""
+	if targetDir := strings.TrimSpace(req.TargetDir); targetDir != "" {
+		if isDigits(targetDir) {
+			saveDirCID = targetDir
+		} else {
+			normDir := normalizeRemotePath(targetDir)
+			if normDir != "/" {
+				resolved, rErr := p.resolveDirCID(ctx, backend, rootCID, normDir)
+				if rErr != nil {
+					return nil, rErr
+				}
+				saveDirCID = resolved
+			}
 		}
-		cid = resolved
+	} else if offlineDirCID != "" && offlineDirCID != "0" {
+		saveDirCID = offlineDirCID
 	}
 
-	fileType := 0
-	switch strings.ToLower(strings.TrimSpace(req.MediaType)) {
-	case "video", "movie", "tv", "series":
-		fileType = 4
-	case "audio", "music":
-		fileType = 5
-	}
-
-	res, err := cli.Search(&driver.SearchOption{
-		SearchValue:  keyword,
-		Cid:          cid,
-		Offset:       0,
-		Limit:        50,
-		Type:         fileType,
-		CountFolders: 1,
-		Order:        "file_name",
-		Asc:          1,
-	})
+	hashes, err := backend.AddOfflineTaskURIs([]string{link}, saveDirCID)
+	transferID := ""
 	if err != nil {
-		return nil, fmt.Errorf("115 网盘搜索失败: %w", err)
-	}
-
-	items := make([]plugin.SearchResultItem, 0, len(res.Files))
-	for _, f := range res.Files {
-		resID := strings.TrimSpace(f.PickCode)
-		if resID == "" {
-			resID = strings.TrimSpace(f.FileID)
+		if errors.Is(err, driver.ErrOfflineTaskExisted) {
+			transferID = p.findExistingOfflineTaskID(backend, link)
 		}
-		items = append(items, plugin.SearchResultItem{
-			ResourceID: resID,
-			Title:      f.Name,
-			SizeBytes:  f.Size,
-			Extra:      fmt.Sprintf("pickcode=%s cid=%s", resID, strings.TrimSpace(f.ParentID)),
-		})
+		if transferID == "" {
+			return nil, p.classify115Err("提交 115 离线任务失败", err)
+		}
+	} else if len(hashes) > 0 {
+		transferID = strings.TrimSpace(hashes[0])
+	}
+	if transferID == "" {
+		return nil, status.Error(codes.Internal, "115 未返回离线任务 ID")
 	}
 
-	return &plugin.SearchResponse{
-		Items: items,
+	targetProvider := strings.TrimSpace(req.TargetProviderID)
+	if targetProvider == "" {
+		targetProvider = pluginIDPan115
+	}
+
+	p.mu.Lock()
+	p.transfers[transferID] = &transferRecord{
+		WorkID:           strings.TrimSpace(req.WorkID),
+		TargetProviderID: targetProvider,
+		TargetDir:        saveDirCID,
+		Title:            strings.TrimSpace(req.Title),
+		SubmittedAt:      p.now(),
+	}
+	p.mu.Unlock()
+
+	return &pluginv2.SubmitTransferResponse{
+		TransferID: transferID,
+		State:      pluginv2.TransferStateQueued,
+		Message:    "离线任务已提交",
 	}, nil
 }
 
-func (a *pan115Adapter) AddOffline(_ context.Context, req plugin.AddOfflineRequest) (*plugin.AddOfflineResponse, error) {
-	cli, _, offlineDir, _, _, _, err := a.snapshot()
-	if err != nil {
-		return nil, err
-	}
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiAddOfflineUrl); err != nil {
-		return nil, err
-	}
-
-	rawURL := strings.TrimSpace(req.Resource)
-	if rawURL == "" {
-		return nil, fmt.Errorf("离线下载 resource/URL 不能为空")
-	}
-
-	saveTarget := strings.TrimSpace(req.TargetDir)
-	if saveTarget == "" {
-		saveTarget = offlineDir
-	}
-	saveCID, err := resolveDirCID(cli, saveTarget)
+func (p *pan115Plugin) GetTransferStatus(ctx context.Context, req pluginv2.GetTransferStatusRequest) (*pluginv2.GetTransferStatusResponse, error) {
+	backend, _, _, _, err := p.authedSnapshot()
 	if err != nil {
 		return nil, err
 	}
 
-	hashes, err := cli.AddOfflineTaskURIs([]string{rawURL}, saveCID)
-	if err != nil {
-		return nil, fmt.Errorf("添加 115 离线任务失败: %w", err)
-	}
-	taskID := ""
-	if len(hashes) > 0 {
-		taskID = strings.TrimSpace(hashes[0])
-	}
-	if taskID == "" {
-		return nil, fmt.Errorf("115 未返回离线任务 info_hash")
+	transferID := strings.TrimSpace(req.TransferID)
+	if transferID == "" {
+		return nil, status.Error(codes.InvalidArgument, "transfer_id 不能为空")
 	}
 
-	return &plugin.AddOfflineResponse{
-		TaskID: taskID,
-	}, nil
-}
-
-func (a *pan115Adapter) Download(_ context.Context, _ plugin.DownloadRequest) (*plugin.DownloadResponse, error) {
-	return nil, fmt.Errorf("pan115-plugin 未启用 L2.Download 本地落盘能力，请通过 L1.GetPlayURL 获取直链播放")
-}
-
-func (a *pan115Adapter) TaskStatus(_ context.Context, req plugin.TaskStatusRequest) (*plugin.TaskStatusResponse, error) {
-	cli, _, _, _, _, _, err := a.snapshot()
-	if err != nil {
-		return nil, err
+	p.mu.RLock()
+	var rec transferRecord
+	if stored, ok := p.transfers[transferID]; ok && stored != nil {
+		rec = *stored
 	}
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiListOfflineUrl); err != nil {
-		return nil, err
+	p.mu.RUnlock()
+
+	targetProvider := rec.TargetProviderID
+	if targetProvider == "" {
+		targetProvider = pluginIDPan115
 	}
 
-	targetID := strings.TrimSpace(req.TaskID)
-	if targetID == "" {
-		return nil, fmt.Errorf("task_id 不能为空")
-	}
-
+	var matched *driver.OfflineTask
 	const maxPages int64 = 10
 	for page := int64(1); page <= maxPages; page++ {
-		resp, err := cli.ListOfflineTask(page)
-		if err != nil {
-			return nil, fmt.Errorf("查询 115 离线任务列表失败 (page=%d): %w", page, err)
+		resp, lErr := backend.ListOfflineTask(page)
+		if lErr != nil {
+			return nil, p.classify115Err("查询 115 离线任务状态失败", lErr)
 		}
 		for _, task := range resp.Tasks {
 			if task == nil {
 				continue
 			}
-			if !strings.EqualFold(task.InfoHash, targetID) && task.FileId != targetID {
-				continue
+			if strings.EqualFold(strings.TrimSpace(task.InfoHash), transferID) {
+				matched = task
+				break
 			}
-			state := mapOfflineState(task)
-			pct := task.Percent
-			if state == "completed" && pct < 100 {
-				pct = 100
-			}
-			msg := strings.TrimSpace(task.Name)
-			if statusText := task.GetStatus(); statusText != "" {
-				if msg != "" {
-					msg = fmt.Sprintf("%s: %s", msg, statusText)
-				} else {
-					msg = statusText
-				}
-			}
-			return &plugin.TaskStatusResponse{
-				TaskID:      task.InfoHash,
-				State:       state,
-				ProgressPct: pct,
-				Message:     msg,
-			}, nil
 		}
-		if page >= resp.PageCount || len(resp.Tasks) == 0 {
+		if matched != nil || page >= resp.PageCount || len(resp.Tasks) == 0 {
 			break
 		}
 	}
 
-	return nil, fmt.Errorf("未找到对应的 115 离线任务: %s", targetID)
+	if matched == nil {
+		if rec.Canceled {
+			return &pluginv2.GetTransferStatusResponse{
+				TransferID:       transferID,
+				WorkID:           rec.WorkID,
+				State:            pluginv2.TransferStateCanceled,
+				TargetProviderID: targetProvider,
+				Message:          "离线任务已取消",
+			}, nil
+		}
+		return nil, status.Errorf(codes.NotFound, "未找到离线任务: %s", transferID)
+	}
+
+	state := mapTransferState(matched.Status)
+	if rec.Canceled && state != pluginv2.TransferStateCompleted {
+		state = pluginv2.TransferStateCanceled
+	}
+	pct := matched.Percent
+	if state == pluginv2.TransferStateCompleted && pct < 100 {
+		pct = 100
+	}
+
+	out := &pluginv2.GetTransferStatusResponse{
+		TransferID:       transferID,
+		WorkID:           rec.WorkID,
+		State:            state,
+		ProgressPct:      pct,
+		Message:          matched.GetStatus(),
+		TargetProviderID: targetProvider,
+	}
+
+	if state == pluginv2.TransferStateCompleted {
+		primaryRef, artifacts := resolveCompletedTransferArtifacts(ctx, backend, matched)
+		out.RemoteRef = primaryRef
+		out.Artifacts = artifacts
+	} else if state == pluginv2.TransferStateFailed {
+		out.ErrorCode = "transfer_failed"
+	}
+
+	return out, nil
 }
 
-func mapOfflineState(task *driver.OfflineTask) string {
-	switch {
-	case task.IsDone():
-		return "completed"
-	case task.IsFailed():
-		return "failed"
-	case task.IsRunning():
-		return "running"
-	case task.IsTodo():
-		return "pending"
-	default:
-		return "pending"
-	}
-}
-
-func resolveDirCID(cli pan115Client, logicalPath string) (string, error) {
-	clean := cleanLogicalPath(logicalPath)
-	if clean == "/" {
-		return "0", nil
-	}
-	trimmed := strings.TrimPrefix(clean, "/")
-	if isDigits(trimmed) {
-		return trimmed, nil
-	}
-
-	resp, err := cli.DirName2CID("/" + trimmed)
+func (p *pan115Plugin) CancelTransfer(_ context.Context, req pluginv2.CancelTransferRequest) (*pluginv2.CancelTransferResponse, error) {
+	backend, _, _, _, err := p.authedSnapshot()
 	if err != nil {
-		return "", fmt.Errorf("解析 115 目录路径 %q 失败: %w", logicalPath, err)
+		return nil, err
 	}
-	cid := strings.TrimSpace(string(resp.CategoryID))
-	if cid == "" || cid == "0" {
-		return "", fmt.Errorf("未找到 115 目录: %s", logicalPath)
+
+	transferID := strings.TrimSpace(req.TransferID)
+	if transferID == "" {
+		return nil, status.Error(codes.InvalidArgument, "transfer_id 不能为空")
 	}
-	return cid, nil
+
+	if err := backend.DeleteOfflineTasks([]string{transferID}, false); err != nil {
+		return nil, p.classify115Err("取消 115 离线任务失败", err)
+	}
+
+	p.mu.Lock()
+	if rec, ok := p.transfers[transferID]; ok && rec != nil {
+		rec.Canceled = true
+	} else {
+		p.transfers[transferID] = &transferRecord{
+			TargetProviderID: pluginIDPan115,
+			SubmittedAt:      p.now(),
+			Canceled:         true,
+		}
+	}
+	p.mu.Unlock()
+
+	return &pluginv2.CancelTransferResponse{
+		TransferID: transferID,
+		Canceled:   true,
+		State:      pluginv2.TransferStateCanceled,
+		Message:    "离线任务已取消",
+	}, nil
 }
 
-func resolvePickCode(cli pan115Client, rawFileID string) (string, error) {
-	cleaned := strings.TrimSpace(strings.TrimLeft(rawFileID, "/"))
-	if cleaned == "" {
-		return "", fmt.Errorf("file_id / pickcode 不能为空")
+// -----------------------------------------------------------------------------
+// Internal Helpers
+// -----------------------------------------------------------------------------
+
+func (p *pan115Plugin) authedSnapshot() (pan115Backend, string, string, string, error) {
+	p.mu.RLock()
+	backend := p.backend
+	cookie := p.cookie
+	rootCID := p.rootCID
+	ua := p.userAgent
+	mode := p.mode
+	p.mu.RUnlock()
+
+	if cookie == "" || backend == nil {
+		return nil, "", "", "", status.Error(codes.Unauthenticated, "尚未登录 115 网盘，请先扫码登录或配置 Cookie")
 	}
-	// Accept optional "<pickcode>/<filename>" form if any caller appends display filename.
+	if rootCID == "" {
+		rootCID = "0"
+	}
+	if ua == "" {
+		ua = defaultUA
+	}
+	if mode != pluginv2.DeliveryModeRedirect {
+		mode = pluginv2.DeliveryModeProxy
+	}
+	return backend, rootCID, ua, mode, nil
+}
+
+func (p *pan115Plugin) resolveDirCID(ctx context.Context, backend pan115Backend, rootCID, dirPath string) (string, error) {
+	normPath := normalizeRemotePath(dirPath)
+	if rootCID == "" {
+		rootCID = "0"
+	}
+	if normPath == "/" {
+		return rootCID, nil
+	}
+
+	now := p.now()
+	p.mu.RLock()
+	if cached, ok := p.cidCache[normPath]; ok && now.Before(cached.expiresAt) && cached.cid != "" {
+		p.mu.RUnlock()
+		return cached.cid, nil
+	}
+	p.mu.RUnlock()
+
+	// When mounting from 115 root ("0"), try direct path-to-CID lookup first.
+	if rootCID == "0" {
+		cid, err := backend.DirName2CID(normPath)
+		if err == nil && cid != "" && cid != "0" {
+			p.mu.Lock()
+			p.cidCache[normPath] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
+			p.mu.Unlock()
+			return cid, nil
+		}
+		if err != nil && (isRateLimitErr(err) || isAuthErr(err)) {
+			return "", p.classify115Err(fmt.Sprintf("解析目录 %q 失败", normPath), err)
+		}
+	}
+
+	// Segment walk from rootCID (supports non-zero root_cid and mock backends without DirName2CID).
+	curCID := rootCID
+	curPath := "/"
+	segments := strings.Split(strings.TrimPrefix(normPath, "/"), "/")
+	for _, seg := range segments {
+		if ctx.Err() != nil {
+			return "", status.FromContextError(ctx.Err()).Err()
+		}
+		if seg == "" {
+			continue
+		}
+		nextPath := path.Join(curPath, seg)
+		p.mu.RLock()
+		cached, ok := p.cidCache[nextPath]
+		p.mu.RUnlock()
+		if ok && now.Before(cached.expiresAt) && cached.cid != "" {
+			curCID = cached.cid
+			curPath = nextPath
+			continue
+		}
+
+		entries, err := backend.List(curCID)
+		if err != nil {
+			return "", p.classify115Err(fmt.Sprintf("定位目录 %q 失败", normPath), err)
+		}
+		matchedCID := ""
+		p.mu.Lock()
+		for _, f := range entries {
+			if !f.IsDirectory {
+				continue
+			}
+			childCID := strings.TrimSpace(f.FileID)
+			if childCID == "" {
+				continue
+			}
+			p.cidCache[path.Join(curPath, f.Name)] = cidCacheEntry{
+				cid:       childCID,
+				expiresAt: now.Add(cidCacheTTL),
+			}
+			if f.Name == seg {
+				matchedCID = childCID
+			}
+		}
+		p.mu.Unlock()
+
+		if matchedCID == "" {
+			return "", status.Errorf(codes.NotFound, "未找到 115 目录: %s", normPath)
+		}
+		curCID = matchedCID
+		curPath = nextPath
+	}
+	return curCID, nil
+}
+
+func (p *pan115Plugin) resolvePickCode(backend pan115Backend, rawRef string) (string, error) {
+	cleaned := strings.TrimSpace(strings.TrimLeft(rawRef, "/"))
+	if cleaned == "" {
+		return "", status.Error(codes.InvalidArgument, "remote_ref 不能为空")
+	}
 	if idx := strings.IndexByte(cleaned, '/'); idx > 0 {
 		cleaned = cleaned[:idx]
 	}
-	// Numeric ID fallback: resolve to PickCode via 115 GetFile API.
 	if isDigits(cleaned) {
-		file, err := cli.GetFile(cleaned)
+		file, err := backend.GetFile(cleaned)
 		if err != nil {
-			return "", fmt.Errorf("根据文件 ID %s 查询 115 pickcode 失败: %w", cleaned, err)
+			return "", p.classify115Err(fmt.Sprintf("查询文件 %s 失败", cleaned), err)
 		}
-		if strings.TrimSpace(file.PickCode) != "" {
+		if file != nil && strings.TrimSpace(file.PickCode) != "" {
 			return strings.TrimSpace(file.PickCode), nil
 		}
 	}
 	return cleaned, nil
 }
 
-func cleanLogicalPath(raw string) string {
+func (p *pan115Plugin) crawlTree(
+	ctx context.Context,
+	backend pan115Backend,
+	rootPath string,
+	rootCID string,
+	maxDepth int,
+) (map[string][]pluginv2.StorageEntry, map[string]pluginv2.StorageEntry, map[string]string, error) {
+	type queueItem struct {
+		path  string
+		cid   string
+		depth int
+	}
+
+	dirs := make(map[string][]pluginv2.StorageEntry)
+	files := make(map[string]pluginv2.StorageEntry)
+	cids := make(map[string]string)
+	visited := map[string]bool{rootPath: true}
+	queue := []queueItem{{path: rootPath, cid: rootCID, depth: 0}}
+
+	for len(queue) > 0 {
+		if ctx.Err() != nil {
+			return nil, nil, nil, status.FromContextError(ctx.Err()).Err()
+		}
+		cur := queue[0]
+		queue = queue[1:]
+
+		listed, err := backend.List(cur.cid)
+		if err != nil {
+			return nil, nil, nil, p.classify115Err(fmt.Sprintf("扫描目录 %q 失败", cur.path), err)
+		}
+		cids[cur.path] = cur.cid
+
+		dirEntries := make([]pluginv2.StorageEntry, 0, len(listed))
+		for _, f := range listed {
+			entry := fileToStorageEntry(cur.path, f)
+			dirEntries = append(dirEntries, entry)
+			if entry.IsDir {
+				if cur.depth < maxDepth && entry.RemoteRef != "" {
+					childPath := path.Join(cur.path, entry.Name)
+					if !visited[childPath] {
+						visited[childPath] = true
+						queue = append(queue, queueItem{
+							path:  childPath,
+							cid:   entry.RemoteRef,
+							depth: cur.depth + 1,
+						})
+					}
+				}
+				continue
+			}
+			if entry.RemoteRef != "" {
+				files[entry.RemoteRef] = entry
+			}
+		}
+		sortStorageEntries(dirEntries)
+		dirs[cur.path] = dirEntries
+	}
+	return dirs, files, cids, nil
+}
+
+func (p *pan115Plugin) collectBaselineLocked(rootPath string) map[string]pluginv2.StorageEntry {
+	baseline := make(map[string]pluginv2.StorageEntry)
+	for dirPath, entries := range p.listedDirs {
+		if !pathWithinRoot(dirPath, rootPath) {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir || entry.RemoteRef == "" {
+				continue
+			}
+			baseline[entry.RemoteRef] = entry
+		}
+	}
+	return baseline
+}
+
+func (p *pan115Plugin) replaceListedSubtreeLocked(
+	rootPath string,
+	currentDirs map[string][]pluginv2.StorageEntry,
+	currentCIDs map[string]string,
+	now time.Time,
+) {
+	for dirPath := range p.listedDirs {
+		if pathWithinRoot(dirPath, rootPath) {
+			delete(p.listedDirs, dirPath)
+		}
+	}
+	for dirPath := range p.dirCIDs {
+		if pathWithinRoot(dirPath, rootPath) {
+			delete(p.dirCIDs, dirPath)
+		}
+	}
+	for dirPath, entries := range currentDirs {
+		p.listedDirs[dirPath] = append([]pluginv2.StorageEntry(nil), entries...)
+	}
+	for dirPath, cid := range currentCIDs {
+		p.dirCIDs[dirPath] = cid
+		p.cidCache[dirPath] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
+	}
+}
+
+func (p *pan115Plugin) issueWatchCursorLocked(rootPath string, pending []pluginv2.StorageChange) string {
+	now := p.now()
+	if len(p.watchCursors) > 64 {
+		for k, v := range p.watchCursors {
+			if now.Sub(v.createdAt) > 2*time.Hour {
+				delete(p.watchCursors, k)
+			}
+		}
+	}
+	p.cursorSeq++
+	id := fmt.Sprintf("115c-%d-%d", now.Unix(), p.cursorSeq)
+	p.watchCursors[id] = watchCursorState{
+		rootPath:  rootPath,
+		pending:   pending,
+		createdAt: now,
+	}
+	return id
+}
+
+func (p *pan115Plugin) consumeWatchPendingLocked(rootPath string, changes []pluginv2.StorageChange, limit int) ([]pluginv2.StorageChange, string, bool) {
+	if limit > 0 && len(changes) > limit {
+		batch := append([]pluginv2.StorageChange(nil), changes[:limit]...)
+		rem := append([]pluginv2.StorageChange(nil), changes[limit:]...)
+		nextCursor := p.issueWatchCursorLocked(rootPath, rem)
+		return batch, nextCursor, true
+	}
+	nextCursor := p.issueWatchCursorLocked(rootPath, nil)
+	return changes, nextCursor, false
+}
+
+func (p *pan115Plugin) findExistingOfflineTaskID(backend pan115Backend, link string) string {
+	if btih := extractMagnetBTIH(link); btih != "" {
+		return btih
+	}
+	resp, err := backend.ListOfflineTask(1)
+	if err != nil {
+		return ""
+	}
+	trimmedLink := strings.TrimSpace(link)
+	for _, t := range resp.Tasks {
+		if t == nil {
+			continue
+		}
+		if strings.TrimSpace(t.Url) == trimmedLink && strings.TrimSpace(t.InfoHash) != "" {
+			return strings.TrimSpace(t.InfoHash)
+		}
+	}
+	return ""
+}
+
+func resolveCompletedTransferArtifacts(ctx context.Context, backend pan115Backend, task *driver.OfflineTask) (string, []pluginv2.BoundArtifact) {
+	if task == nil {
+		return "", nil
+	}
+	candidateID := strings.TrimSpace(task.FileId)
+	if candidateID == "" {
+		candidateID = strings.TrimSpace(task.DelFileId)
+	}
+	if candidateID == "" {
+		return "", nil
+	}
+
+	file, err := backend.GetFile(candidateID)
+	if err == nil && file != nil && !file.IsDirectory && strings.TrimSpace(file.FileID) != "" {
+		ref := pickCodeOrID(*file)
+		if ref == "" {
+			ref = candidateID
+		}
+		return ref, []pluginv2.BoundArtifact{{
+			RemoteRef:   ref,
+			Name:        file.Name,
+			SizeBytes:   file.Size,
+			TechProfile: &pluginv2.TechProfile{SizeBytes: file.Size},
+		}}
+	}
+
+	dirCID := candidateID
+	if err == nil && file != nil && file.IsDirectory && strings.TrimSpace(file.FileID) != "" {
+		dirCID = strings.TrimSpace(file.FileID)
+	}
+
+	collected := collectTransferFiles(ctx, backend, dirCID, "/", maxTransferDepth, maxTransferFiles)
+	if len(collected) == 0 {
+		if err == nil && file != nil {
+			if ref := pickCodeOrID(*file); ref != "" {
+				return ref, []pluginv2.BoundArtifact{{
+					RemoteRef:   ref,
+					Name:        file.Name,
+					SizeBytes:   file.Size,
+					TechProfile: &pluginv2.TechProfile{SizeBytes: file.Size},
+				}}
+			}
+		}
+		return candidateID, nil
+	}
+
+	videos := make([]pluginv2.BoundArtifact, 0, len(collected))
+	for _, a := range collected {
+		if isVideoFile(a.Name) {
+			videos = append(videos, a)
+		}
+	}
+	selected := collected
+	if len(videos) > 0 {
+		selected = videos
+	}
+
+	primaryRef := selected[0].RemoteRef
+	largestSize := selected[0].SizeBytes
+	for _, a := range selected[1:] {
+		if a.SizeBytes > largestSize {
+			largestSize = a.SizeBytes
+			primaryRef = a.RemoteRef
+		}
+	}
+	return primaryRef, selected
+}
+
+func collectTransferFiles(
+	ctx context.Context,
+	backend pan115Backend,
+	rootCID string,
+	rootPath string,
+	maxDepth int,
+	maxFiles int,
+) []pluginv2.BoundArtifact {
+	type qItem struct {
+		cid   string
+		path  string
+		depth int
+	}
+	queue := []qItem{{cid: rootCID, path: rootPath, depth: 0}}
+	visited := map[string]bool{rootCID: true}
+	var out []pluginv2.BoundArtifact
+
+	for len(queue) > 0 && len(out) < maxFiles {
+		if ctx.Err() != nil {
+			break
+		}
+		cur := queue[0]
+		queue = queue[1:]
+
+		listed, err := backend.List(cur.cid)
+		if err != nil {
+			continue
+		}
+		for _, f := range listed {
+			if f.IsDirectory {
+				cid := strings.TrimSpace(f.FileID)
+				if cur.depth < maxDepth && cid != "" && !visited[cid] {
+					visited[cid] = true
+					queue = append(queue, qItem{
+						cid:   cid,
+						path:  path.Join(cur.path, f.Name),
+						depth: cur.depth + 1,
+					})
+				}
+				continue
+			}
+			ref := pickCodeOrID(f)
+			if ref == "" {
+				continue
+			}
+			out = append(out, pluginv2.BoundArtifact{
+				RemoteRef:   ref,
+				Path:        cur.path,
+				Name:        f.Name,
+				SizeBytes:   f.Size,
+				TechProfile: &pluginv2.TechProfile{SizeBytes: f.Size},
+			})
+			if len(out) >= maxFiles {
+				break
+			}
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out
+}
+
+func (p *pan115Plugin) classify115Err(prefix string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	if isRateLimitErr(err) {
+		now := p.now()
+		p.mu.Lock()
+		p.rateLimitResetUnix = now.Unix() + rateLimitCoolSec
+		p.healthCache = healthCacheState{}
+		p.mu.Unlock()
+		return status.Error(codes.ResourceExhausted, "115 风控限流，请稍后重试")
+	}
+	if isAuthErr(err) {
+		now := p.now()
+		p.mu.Lock()
+		p.healthCache = healthCacheState{
+			message:   "auth_expired",
+			expiresAt: now.Add(healthCheckTTL),
+		}
+		p.mu.Unlock()
+		return status.Error(codes.Unauthenticated, "115 登录状态已失效，请重新扫码登录")
+	}
+	if isNotFoundErr(err) {
+		return status.Errorf(codes.NotFound, "%s: 目标不存在或已删除", prefix)
+	}
+	return status.Errorf(codes.Unavailable, "%s: %v", prefix, sanitizeErr(err))
+}
+
+func isRateLimitErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"429", "too many", "rate limit", "限流", "风控", "频繁", "异常操作", "滑动验证"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAuthErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, target := range []error{
+		driver.ErrNotLogin,
+		driver.ErrBadCookie,
+		driver.ErrCredentialInvalid,
+		driver.ErrDoesLoggedOut,
+		driver.ErrSessionExited,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not login") || strings.Contains(msg, "bad cookie") || strings.Contains(msg, "kicked out")
+}
+
+func isNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, target := range []error{
+		driver.ErrNotExist,
+		driver.ErrDownloadFileNotExistOrHasDeleted,
+		driver.ErrPickCodeNotExist,
+		driver.ErrPickCodeIsNotExistOrHasDeleted,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	// Strip URL query strings or cookie-like fragments to avoid leaking secrets in logs/errors.
+	if idx := strings.Index(msg, "UID="); idx >= 0 {
+		msg = msg[:idx] + "[redacted]"
+	}
+	if idx := strings.Index(msg, "SEID="); idx >= 0 {
+		msg = msg[:idx] + "[redacted]"
+	}
+	if idx := strings.Index(msg, "https://"); idx >= 0 {
+		if q := strings.Index(msg[idx:], "?"); q > 0 {
+			msg = msg[:idx+q] + "?[redacted]"
+		}
+	}
+	return msg
+}
+
+func fileToStorageEntry(dirPath string, f driver.File) pluginv2.StorageEntry {
+	ref := pickCodeOrID(f)
+	if f.IsDirectory {
+		ref = strings.TrimSpace(f.FileID)
+	}
+	modUnix := f.UpdateTime.Unix()
+	if modUnix <= 0 {
+		modUnix = f.CreateTime.Unix()
+	}
+	if modUnix < 0 {
+		modUnix = 0
+	}
+	entry := pluginv2.StorageEntry{
+		RemoteRef:    ref,
+		Path:         dirPath,
+		Name:         f.Name,
+		IsDir:        f.IsDirectory,
+		SizeBytes:    f.Size,
+		ModifiedUnix: modUnix,
+	}
+	if !f.IsDirectory {
+		entry.SHA1 = strings.TrimSpace(f.Sha1)
+		entry.MimeType = detectMimeType(f.Name)
+	}
+	return entry
+}
+
+func pickCodeOrID(f driver.File) string {
+	if pc := strings.TrimSpace(f.PickCode); pc != "" {
+		return pc
+	}
+	return strings.TrimSpace(f.FileID)
+}
+
+func sortStorageEntries(entries []pluginv2.StorageEntry) {
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir != entries[j].IsDir {
+			return entries[i].IsDir
+		}
+		li, lj := strings.ToLower(entries[i].Name), strings.ToLower(entries[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		if entries[i].Name != entries[j].Name {
+			return entries[i].Name < entries[j].Name
+		}
+		return entries[i].RemoteRef < entries[j].RemoteRef
+	})
+}
+
+func storageEntryChanged(a, b pluginv2.StorageEntry) bool {
+	return a.Name != b.Name ||
+		a.Path != b.Path ||
+		a.SizeBytes != b.SizeBytes ||
+		a.ModifiedUnix != b.ModifiedUnix ||
+		a.SHA1 != b.SHA1
+}
+
+func pathWithinRoot(targetPath, rootPath string) bool {
+	if rootPath == "/" {
+		return true
+	}
+	return targetPath == rootPath || strings.HasPrefix(targetPath, rootPath+"/")
+}
+
+func normalizeRemotePath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "/" {
 		return "/"
@@ -612,26 +1650,6 @@ func cleanLogicalPath(raw string) string {
 		return "/"
 	}
 	return cleaned
-}
-
-func joinLogicalPath(rootPath, reqPath string) string {
-	base := cleanLogicalPath(rootPath)
-	rel := strings.TrimSpace(reqPath)
-	if rel == "" || rel == "/" {
-		return base
-	}
-	relClean := cleanLogicalPath(rel)
-	relTrim := strings.TrimPrefix(relClean, "/")
-	if isDigits(relTrim) {
-		return relClean
-	}
-	if base == "/" {
-		return relClean
-	}
-	if relClean == base || strings.HasPrefix(relClean, base+"/") {
-		return relClean
-	}
-	return path.Clean(base + "/" + relTrim)
 }
 
 func isDigits(s string) bool {
@@ -665,133 +1683,111 @@ func normalizeQRLoginApp(raw string) driver.LoginApp {
 	}
 }
 
-func (a *pan115Adapter) StartQRAuth(_ context.Context, req plugin.QRAuthStartRequest) (*plugin.QRAuthStartResponse, error) {
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiQrcodeToken); err != nil {
-		return nil, err
+func formatCredentialCookie(cr *driver.Credential) string {
+	if cr == nil {
+		return ""
 	}
-
-	a.mu.RLock()
-	ua := a.userAgent
-	a.mu.RUnlock()
-	if ua == "" {
-		ua = driver.UA115Browser
+	uid := strings.TrimSpace(cr.UID)
+	cid := strings.TrimSpace(cr.CID)
+	seid := strings.TrimSpace(cr.SEID)
+	kid := strings.TrimSpace(cr.KID)
+	if uid == "" || cid == "" || seid == "" {
+		return ""
 	}
-
-	cli := a.newDriverClient(ua, nil)
-	sess, err := cli.QRCodeStart()
-	if err != nil {
-		return nil, fmt.Errorf("获取 115 登录二维码失败: %w", err)
+	parts := []string{
+		"UID=" + uid,
+		"CID=" + cid,
+		"SEID=" + seid,
 	}
-	pngBytes, err := sess.QRCode()
-	if err != nil {
-		return nil, fmt.Errorf("生成 115 二维码图像失败: %w", err)
+	if kid != "" {
+		parts = append(parts, "KID="+kid)
 	}
-	imgDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
-
-	app := normalizeQRLoginApp(req.App)
-	a.mu.Lock()
-	now := time.Now()
-	for k, v := range a.qrSessions {
-		if now.Sub(v.createdAt) > 15*time.Minute {
-			delete(a.qrSessions, k)
-		}
-	}
-	a.qrSessions[sess.UID] = qrSessionEntry{
-		session:   sess,
-		app:       app,
-		ua:        ua,
-		createdAt: now,
-	}
-	a.mu.Unlock()
-
-	return &plugin.QRAuthStartResponse{
-		SessionID:    sess.UID,
-		QRCodeData:   sess.QrcodeContent,
-		QRCodeImage:  imgDataURL,
-		ExpiresInSec: 300,
-		Message:      "请使用手机 115 App 扫描二维码",
-	}, nil
+	return strings.Join(parts, "; ")
 }
 
-func (a *pan115Adapter) PollQRAuth(_ context.Context, req plugin.QRAuthPollRequest) (*plugin.QRAuthPollResponse, error) {
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiQrcodeStatus); err != nil {
-		return nil, err
-	}
-
-	sid := strings.TrimSpace(req.SessionID)
-	a.mu.RLock()
-	entry, ok := a.qrSessions[sid]
-	a.mu.RUnlock()
-	if !ok || entry.session == nil {
-		return &plugin.QRAuthPollResponse{
-			State:   "expired",
-			Message: "扫码会话不存在或已过期，请重新获取二维码",
-		}, nil
-	}
-
-	cli := a.newDriverClient(entry.ua, nil)
-	status, err := cli.QRCodeStatus(entry.session)
-	if err != nil {
-		return nil, fmt.Errorf("查询 115 扫码状态失败: %w", err)
-	}
-
-	switch {
-	case status.IsAllowed():
-		if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiQrcodeLogin); err != nil {
-			return nil, err
-		}
-		cr, err := cli.QRCodeLoginWithApp(entry.session, entry.app)
-		if err != nil {
-			return nil, fmt.Errorf("换取 115 登录凭据失败: %w", err)
-		}
-		cookieStr := cr.Cookie()
-		built, err := a.buildClient(cookieStr, entry.ua)
-		if err != nil {
-			return nil, err
-		}
-		a.mu.Lock()
-		a.cookie = cookieStr
-		a.client = built
-		delete(a.qrSessions, sid)
-		a.mu.Unlock()
-		return &plugin.QRAuthPollResponse{
-			State:   "confirmed",
-			Message: "扫码登录成功，Cookie 已自动保存",
-			ConfigUpdates: map[string]string{
-				"cookie": cookieStr,
-			},
-		}, nil
-	case status.IsScanned():
-		return &plugin.QRAuthPollResponse{
-			State:   "scanned",
-			Message: "已扫码，请在手机 115 App 中点击确认登录",
-		}, nil
-	case status.IsCanceled():
-		a.mu.Lock()
-		delete(a.qrSessions, sid)
-		a.mu.Unlock()
-		return &plugin.QRAuthPollResponse{
-			State:   "canceled",
-			Message: "手机端已取消登录",
-		}, nil
-	case status.IsExpired():
-		a.mu.Lock()
-		delete(a.qrSessions, sid)
-		a.mu.Unlock()
-		return &plugin.QRAuthPollResponse{
-			State:   "expired",
-			Message: "二维码已过期，请刷新重试",
-		}, nil
+func mapTransferState(s int) string {
+	switch s {
+	case 0:
+		return pluginv2.TransferStateQueued
+	case 1:
+		return pluginv2.TransferStateRunning
+	case 2:
+		return pluginv2.TransferStateCompleted
+	case -1:
+		return pluginv2.TransferStateFailed
 	default:
-		return &plugin.QRAuthPollResponse{
-			State:   "waiting",
-			Message: "等待手机扫码...",
-		}, nil
+		return pluginv2.TransferStateRunning
 	}
+}
+
+func parseDownloadURLExpiry(rawURL string, nowUnix int64) int64 {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return 0
+	}
+	rawT := strings.TrimSpace(u.Query().Get("t"))
+	if rawT == "" {
+		return 0
+	}
+	ts, err := strconv.ParseInt(rawT, 10, 64)
+	if err != nil || ts <= nowUnix {
+		return 0
+	}
+	return ts
+}
+
+var btihHexRe = regexp.MustCompile(`(?i)xt=urn:btih:([a-f0-9]{40})`)
+
+func extractMagnetBTIH(link string) string {
+	m := btihHexRe.FindStringSubmatch(link)
+	if len(m) != 2 {
+		return ""
+	}
+	raw := strings.ToLower(m[1])
+	if _, err := hex.DecodeString(raw); err != nil {
+		return ""
+	}
+	return raw
+}
+
+var videoMIMEOverrides = map[string]string{
+	".mkv":  "video/x-matroska",
+	".mp4":  "video/mp4",
+	".m4v":  "video/x-m4v",
+	".mov":  "video/quicktime",
+	".avi":  "video/x-msvideo",
+	".wmv":  "video/x-ms-wmv",
+	".ts":   "video/mp2t",
+	".m2ts": "video/mp2t",
+	".flv":  "video/x-flv",
+	".webm": "video/webm",
+	".rmvb": "application/vnd.rn-realmedia-vbr",
+	".iso":  "application/x-iso9660-image",
+	".strm": "text/plain",
+}
+
+func detectMimeType(name string) string {
+	ext := strings.ToLower(path.Ext(strings.TrimSpace(name)))
+	if ext == "" {
+		return ""
+	}
+	if ct, ok := videoMIMEOverrides[ext]; ok {
+		return ct
+	}
+	return mime.TypeByExtension(ext)
+}
+
+func isVideoFile(name string) bool {
+	ct := detectMimeType(name)
+	if strings.HasPrefix(ct, "video/") {
+		return true
+	}
+	ext := strings.ToLower(path.Ext(strings.TrimSpace(name)))
+	return ext == ".rmvb" || ext == ".iso"
 }
 
 func main() {
-	if err := plugin.Serve(pan115Manifest, newPan115Adapter()); err != nil {
+	if err := pluginv2.Serve(pan115Manifest(), newPan115Plugin()); err != nil {
 		log.Printf("pan115-plugin exit error: %v", err)
 		os.Exit(1)
 	}

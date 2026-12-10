@@ -1,490 +1,740 @@
-//go:build linux
-
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"io"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SheltonZhu/115driver/pkg/driver"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-	"github.com/wenfer/YiJie-plugins/sdk/plugin"
+	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
+type mock115Backend struct {
+	mu sync.Mutex
 
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
+	cookieErr   error
+	cookieCalls atomic.Int32
 
-func jsonHTTPResponse(status int, payload any) *http.Response {
-	b, _ := json.Marshal(payload)
-	return &http.Response{
-		StatusCode: status,
-		Header:     http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
-		Body:       io.NopCloser(strings.NewReader(string(b))),
-	}
-}
+	dirCIDs map[string]string
+	dirs    map[string][]driver.File
+	files   map[string]*driver.File
 
-type testClientWrapper struct {
-	*driver.Pan115Client
 	downloadFn func(pickCode, ua string) (*driver.DownloadInfo, error)
-	offlineFn  func(uris []string, saveDirID string) ([]string, error)
+
+	submittedURIs  [][]string
+	submittedDirs  []string
+	addOfflineFn   func(uris []string, saveDirID string) ([]string, error)
+	offlinePages   map[int64]driver.OfflineTaskResp
+	deletedHashes  [][]string
+	deleteOfflineE error
+
+	qrSession   *driver.QRCodeSession
+	qrStatuses  []*driver.QRCodeStatus
+	qrStatusIdx int
+	qrCred      *driver.Credential
+	qrAppSeen   driver.LoginApp
 }
 
-func (w *testClientWrapper) DownloadWithUA(pickCode, ua string) (*driver.DownloadInfo, error) {
-	if w.downloadFn != nil {
-		return w.downloadFn(pickCode, ua)
-	}
-	return w.Pan115Client.DownloadWithUA(pickCode, ua)
-}
-
-func (w *testClientWrapper) AddOfflineTaskURIs(uris []string, saveDirID string, opts ...driver.OfflineOption) ([]string, error) {
-	if w.offlineFn != nil {
-		return w.offlineFn(uris, saveDirID)
-	}
-	return w.Pan115Client.AddOfflineTaskURIs(uris, saveDirID, opts...)
-}
-
-func (w *testClientWrapper) QRCodeLoginWithApp(s *driver.QRCodeSession, app driver.LoginApp) (*driver.Credential, error) {
-	return w.Pan115Client.QRCodeLoginWithApp(s, app)
-}
-
-const sample115Cookie = "UID=123456_A1_1700000000; CID=abc123cid; SEID=xyz789seid; KID=kid456"
-
-func TestPan115ManifestValidation(t *testing.T) {
-	if err := plugin.ValidateManifest(pan115Manifest); err != nil {
-		t.Fatalf("ValidateManifest(pan115Manifest) failed: %v", err)
-	}
-	if pan115Manifest.ContractVersion != "1.2" {
-		t.Fatalf("expected ContractVersion 1.2, got %q", pan115Manifest.ContractVersion)
-	}
-	if pan115Manifest.Sandbox == nil || !pan115Manifest.Sandbox.RequireOutboundProxy {
-		t.Fatalf("expected Sandbox.RequireOutboundProxy=true")
-	}
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiFileList); err != nil {
-		t.Fatalf("expected 115 webapi to be allowed by manifest permissions: %v", err)
-	}
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, driver.ApiDownloadGetUrl); err != nil {
-		t.Fatalf("expected 115 proapi to be allowed by manifest permissions: %v", err)
-	}
-	if err := plugin.CheckNetworkPermission(pan115Manifest.Permissions, "https://example.com/evil"); err == nil {
-		t.Fatalf("expected unrelated external domain to be denied")
+func newMock115Backend() *mock115Backend {
+	return &mock115Backend{
+		dirCIDs:      make(map[string]string),
+		dirs:         make(map[string][]driver.File),
+		files:        make(map[string]*driver.File),
+		offlinePages: make(map[int64]driver.OfflineTaskResp),
 	}
 }
 
-func TestPan115ConfigureValidation(t *testing.T) {
-	a := newPan115Adapter()
-	// Empty cookie should succeed during Configure (deferred QR login), reporting unhealthy until configured.
-	if err := a.Configure(context.Background(), map[string]string{}); err != nil {
-		t.Fatalf("expected empty cookie Configure to defer auth cleanly, got %v", err)
+func (m *mock115Backend) CookieCheck() error {
+	m.cookieCalls.Add(1)
+	m.mu.Lock()
+	err := m.cookieErr
+	m.mu.Unlock()
+	return err
+}
+
+func (m *mock115Backend) DirName2CID(dir string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cid, ok := m.dirCIDs[dir]; ok {
+		return cid, nil
 	}
-	if ok, _ := a.Health(context.Background()); ok {
-		t.Fatalf("expected Health=false when cookie is empty")
+	return "", driver.ErrNotExist
+}
+
+func (m *mock115Backend) List(cid string) ([]driver.File, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	items, ok := m.dirs[cid]
+	if !ok {
+		return nil, nil
 	}
-	if err := a.Configure(context.Background(), map[string]string{"cookie": "invalid"}); err == nil {
-		t.Fatalf("expected error when non-empty cookie misses UID/CID/SEID")
+	out := make([]driver.File, len(items))
+	copy(out, items)
+	return out, nil
+}
+
+func (m *mock115Backend) GetFile(fileID string) (*driver.File, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.files[fileID]
+	if !ok {
+		return nil, driver.ErrNotExist
+	}
+	cp := *f
+	return &cp, nil
+}
+
+func (m *mock115Backend) DownloadWithUA(pickCode, ua string) (*driver.DownloadInfo, error) {
+	m.mu.Lock()
+	fn := m.downloadFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(pickCode, ua)
+	}
+	return &driver.DownloadInfo{
+		FileName: "movie.mkv",
+		FileSize: 2048,
+		PickCode: pickCode,
+		Url: driver.FileDownloadUrl{
+			Url:   "https://cdn.115cdn.net/dl/" + pickCode + "?t=4102444800",
+			Valid: true,
+		},
+		Header: http.Header{
+			"Cookie": {"acw_tc=demo123"},
+		},
+	}, nil
+}
+
+func (m *mock115Backend) AddOfflineTaskURIs(uris []string, saveDirID string) ([]string, error) {
+	m.mu.Lock()
+	m.submittedURIs = append(m.submittedURIs, append([]string(nil), uris...))
+	m.submittedDirs = append(m.submittedDirs, saveDirID)
+	fn := m.addOfflineFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(uris, saveDirID)
+	}
+	return []string{"hash-001"}, nil
+}
+
+func (m *mock115Backend) ListOfflineTask(page int64) (driver.OfflineTaskResp, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if resp, ok := m.offlinePages[page]; ok {
+		return resp, nil
+	}
+	return driver.OfflineTaskResp{PageCount: 1}, nil
+}
+
+func (m *mock115Backend) DeleteOfflineTasks(hashes []string, _ bool) error {
+	m.mu.Lock()
+	m.deletedHashes = append(m.deletedHashes, append([]string(nil), hashes...))
+	err := m.deleteOfflineE
+	m.mu.Unlock()
+	return err
+}
+
+func (m *mock115Backend) QRCodeStart() (*driver.QRCodeSession, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.qrSession != nil {
+		return m.qrSession, nil
+	}
+	return &driver.QRCodeSession{
+		UID:           "qr-uid-1",
+		QrcodeContent: "https://115.com/scan?uid=qr-uid-1",
+		Sign:          "sign-1",
+		Time:          1700000000,
+	}, nil
+}
+
+func (m *mock115Backend) QRCodeStatus(_ *driver.QRCodeSession) (*driver.QRCodeStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.qrStatuses) == 0 {
+		return &driver.QRCodeStatus{Status: 0}, nil
+	}
+	idx := m.qrStatusIdx
+	if idx >= len(m.qrStatuses) {
+		idx = len(m.qrStatuses) - 1
+	} else {
+		m.qrStatusIdx++
+	}
+	return m.qrStatuses[idx], nil
+}
+
+func (m *mock115Backend) QRCodeLoginWithApp(_ *driver.QRCodeSession, app driver.LoginApp) (*driver.Credential, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.qrAppSeen = app
+	if m.qrCred != nil {
+		return m.qrCred, nil
+	}
+	return &driver.Credential{
+		UID:  "10001_A1_1700000000",
+		CID:  "cid-xyz",
+		SEID: "seid-xyz",
+		KID:  "kid-xyz",
+	}, nil
+}
+
+func newTestPlugin(mock *mock115Backend) (*pan115Plugin, *time.Time) {
+	now := time.Unix(1700000000, 0)
+	p := newPan115Plugin()
+	p.nowFunc = func() time.Time { return now }
+	p.backendFactory = func(_, _ string) (pan115Backend, error) {
+		return mock, nil
+	}
+	return p, &now
+}
+
+func TestManifestValidation(t *testing.T) {
+	m := pan115Manifest()
+	if err := pluginv2.ValidateManifest(m); err != nil {
+		t.Fatalf("ValidateManifest failed: %v", err)
+	}
+	if m.ContractVersion != pluginv2.ContractVersion {
+		t.Fatalf("unexpected contract_version: %s", m.ContractVersion)
+	}
+	if m.Version != "2.0.0" {
+		t.Fatalf("unexpected version: %s", m.Version)
+	}
+	if !pluginv2.HasCapability(m.Capabilities, pluginv2.CapabilityStorage) ||
+		!pluginv2.HasCapability(m.Capabilities, pluginv2.CapabilityTransfer) ||
+		!pluginv2.HasCapability(m.Capabilities, pluginv2.CapabilityQRAuth) {
+		t.Fatalf("missing expected capabilities: %v", m.Capabilities)
+	}
+	if m.Permissions.ResourceLimits == nil || m.Permissions.ResourceLimits.MaxMemoryMB == 0 {
+		t.Fatalf("expected non-nil ResourceLimits")
+	}
+	if m.Sandbox == nil || !m.Sandbox.RequireOutboundProxy {
+		t.Fatalf("expected RequireOutboundProxy=true")
 	}
 
-	err := a.Configure(context.Background(), map[string]string{
-		"cookie":     sample115Cookie,
-		"root_path":  "Movies",
-		"user_agent": "Custom115UA/1.0",
-		"mode":       "redirect",
-		"ttl_sec":    "600",
-	})
-	if err != nil {
-		t.Fatalf("Configure valid config failed: %v", err)
+	var buf bytes.Buffer
+	if err := pluginv2.ServeArgs(m, newPan115Plugin(), []string{"--print-manifest"}, &buf); err != nil {
+		t.Fatalf("ServeArgs --print-manifest failed: %v", err)
 	}
-	_, rootPath, offlineDir, ua, mode, ttlSec, err := a.snapshot()
-	if err != nil {
-		t.Fatalf("snapshot error: %v", err)
+	var parsed pluginv2.Manifest
+	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid manifest JSON: %v", err)
 	}
-	if rootPath != "/Movies" || offlineDir != "/Movies" {
-		t.Fatalf("unexpected paths: root=%q offline=%q", rootPath, offlineDir)
-	}
-	if ua != "Custom115UA/1.0" || mode != "redirect" || ttlSec != 600 {
-		t.Fatalf("unexpected settings: ua=%q mode=%q ttl=%d", ua, mode, ttlSec)
+	if err := pluginv2.ValidateManifest(parsed); err != nil {
+		t.Fatalf("printed manifest invalid: %v", err)
 	}
 }
 
-func TestPan115HealthListDirSearchAndOffline(t *testing.T) {
-	var seenQueries []string
-	var offlineSavedCID string
+func TestHealthLifecycle(t *testing.T) {
+	mock := newMock115Backend()
+	p, now := newTestPlugin(mock)
+	ctx := context.Background()
 
-	mockRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		u := req.URL.String()
-		seenQueries = append(seenQueries, req.URL.Host+req.URL.Path+"?"+req.URL.RawQuery)
+	// Unconfigured must still report Healthy:true with awaiting_auth and zero CookieCheck calls.
+	if err := p.Configure(ctx, map[string]string{}); err != nil {
+		t.Fatalf("Configure empty failed: %v", err)
+	}
+	hl, err := p.Health(ctx)
+	if err != nil || !hl.Healthy || hl.Message != "awaiting_auth" {
+		t.Fatalf("unexpected unconfigured health: %+v err=%v", hl, err)
+	}
+	if mock.cookieCalls.Load() != 0 {
+		t.Fatalf("expected 0 CookieCheck calls when awaiting auth, got %d", mock.cookieCalls.Load())
+	}
 
-		switch {
-		case req.URL.Host == "my.115.com" && req.URL.Query().Get("ac") == "status":
-			return jsonHTTPResponse(http.StatusOK, map[string]any{"state": true}), nil
-
-		case req.URL.Host == "webapi.115.com" && req.URL.Path == "/files/getid":
-			p := req.URL.Query().Get("path")
-			if p == "Movies" || p == "Movies/SciFi" || p == "Downloads" {
-				return jsonHTTPResponse(http.StatusOK, map[string]any{
-					"state": true,
-					"id":    "288888",
-				}), nil
-			}
-			return jsonHTTPResponse(http.StatusOK, map[string]any{"state": true, "id": "0"}), nil
-
-		case req.URL.Host == "webapi.115.com" && req.URL.Path == "/files":
-			cid := req.URL.Query().Get("cid")
-			offset := req.URL.Query().Get("offset")
-			if cid != "288888" && cid != "999111" {
-				t.Fatalf("unexpected cid requested: %s (%s)", cid, u)
-			}
-			if offset == "2" {
-				return jsonHTTPResponse(http.StatusOK, map[string]any{
-					"state": true,
-					"cid":   cid,
-					"count": 3,
-					"data": []map[string]any{
-						{
-							"fid": "1003",
-							"pid": cid,
-							"cid": cid,
-							"n":   "Dune.2024.mkv",
-							"s":   "4294967296",
-							"pc":  "pc_dune_2024",
-							"tp":  "1700000100",
-						},
-					},
-				}), nil
-			}
-			return jsonHTTPResponse(http.StatusOK, map[string]any{
-				"state": true,
-				"cid":   cid,
-				"count": 3,
-				"data": []map[string]any{
-					{
-						"fid": "",
-						"pid": cid,
-						"cid": "288889",
-						"n":   "SubDir",
-						"s":   "0",
-						"tp":  "1700000000",
-					},
-					{
-						"fid": "1002",
-						"pid": cid,
-						"cid": cid,
-						"n":   "Blade.Runner.mkv",
-						"s":   "2147483648",
-						"pc":  "pc_blade_runner",
-						"tp":  "1700000050",
-					},
-				},
-			}), nil
-
-		case req.URL.Host == "webapi.115.com" && req.URL.Path == "/files/get_info":
-			fid := req.URL.Query().Get("file_id")
-			return jsonHTTPResponse(http.StatusOK, map[string]any{
-				"state": true,
-				"data": []map[string]any{
-					{
-						"fid": fid,
-						"n":   "ByFileID.mkv",
-						"pc":  "pc_resolved_by_fid",
-						"s":   "1024",
-					},
-				},
-			}), nil
-
-		case req.URL.Host == "webapi.115.com" && req.URL.Path == "/files/search":
-			return jsonHTTPResponse(http.StatusOK, map[string]any{
-				"state": true,
-				"count": 1,
-				"data": []map[string]any{
-					{
-						"fid": "5001",
-						"cid": "288888",
-						"n":   "Interstellar.mkv",
-						"s":   "8589934592",
-						"pc":  "pc_interstellar",
-						"tp":  "1700000200",
-					},
-				},
-			}), nil
-
-		case req.URL.Host == "lixian.115.com" && req.URL.Query().Get("ac") == "task_lists":
-			return jsonHTTPResponse(http.StatusOK, map[string]any{
-				"state":      true,
-				"page":       1,
-				"page_count": 1,
-				"tasks": []map[string]any{
-					{
-						"info_hash":   "hash_abc123",
-						"name":        "Interstellar.4K",
-						"status":      2,
-						"percentDone": 100.0,
-					},
-					{
-						"info_hash":   "hash_running",
-						"name":        "Matrix.4K",
-						"status":      1,
-						"percentDone": 42.5,
-					},
-				},
-			}), nil
-
-		default:
-			t.Fatalf("unexpected HTTP call in unit test: %s %s", req.Method, u)
-			return nil, nil
+	// Configured: CookieCheck should be cached for healthCheckTTL (5 min).
+	if err := p.Configure(ctx, map[string]string{"cookie": "UID=1; CID=2; SEID=3"}); err != nil {
+		t.Fatalf("Configure cookie failed: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		hl, err = p.Health(ctx)
+		if err != nil || !hl.Healthy || hl.Message != "ready" {
+			t.Fatalf("iter %d unexpected health: %+v err=%v", i, hl, err)
 		}
-	})
-
-	a := newPan115Adapter()
-	a.httpFactory = func(timeout ...time.Duration) *http.Client {
-		d := 30 * time.Second
-		if len(timeout) > 0 && timeout[0] > 0 {
-			d = timeout[0]
-		}
-		return &http.Client{Transport: mockRT, Timeout: d}
+		*now = now.Add(30 * time.Second)
 	}
-	a.clientFactory = func(httpCli *http.Client, ua string, cr *driver.Credential) pan115Client {
-		realCli := driver.New(driver.WithClient(httpCli), driver.UA(ua))
-		realCli.ImportCredential(cr)
-		return &testClientWrapper{
-			Pan115Client: realCli,
-			downloadFn: func(pickCode, usedUA string) (*driver.DownloadInfo, error) {
-				if usedUA == "" {
-					t.Fatalf("expected non-empty UA passed to DownloadWithUA")
-				}
-				return &driver.DownloadInfo{
-					FileName: "Movie.mkv",
-					PickCode: pickCode,
-					Url: driver.FileDownloadUrl{
-						Url: "https://cdnfhnfile.115.com/dl/" + pickCode,
-					},
-					Header: http.Header{
-						"User-Agent": []string{usedUA},
-					},
-				}, nil
-			},
-			offlineFn: func(uris []string, saveDirID string) ([]string, error) {
-				offlineSavedCID = saveDirID
-				return []string{"hash_abc123"}, nil
-			},
-		}
+	if got := mock.cookieCalls.Load(); got != 1 {
+		t.Fatalf("expected cached CookieCheck count=1 within TTL, got %d", got)
 	}
 
-	err := a.Configure(context.Background(), map[string]string{
-		"cookie":     sample115Cookie,
-		"root_path":  "/Movies",
-		"offline_dir": "/Downloads",
-	})
-	if err != nil {
-		t.Fatalf("Configure failed: %v", err)
+	// Advance past TTL and simulate expired cookie -> Healthy:true with auth_expired.
+	*now = now.Add(5 * time.Minute)
+	mock.mu.Lock()
+	mock.cookieErr = driver.ErrBadCookie
+	mock.mu.Unlock()
+
+	hl, err = p.Health(ctx)
+	if err != nil || !hl.Healthy || hl.Message != "auth_expired" {
+		t.Fatalf("expected auth_expired staying healthy, got %+v err=%v", hl, err)
 	}
 
-	ok, msg := a.Health(context.Background())
-	if !ok || msg != "ok" {
-		t.Fatalf("expected healthy ok, got ok=%v msg=%q", ok, msg)
-	}
+	// Advance past TTL and simulate rate limit -> Healthy:true with RateLimitResetUnix.
+	*now = now.Add(6 * time.Minute)
+	mock.mu.Lock()
+	mock.cookieErr = errors.New("429 too many requests 风控限流")
+	mock.mu.Unlock()
 
-	// Page 1 of /Movies/SciFi -> resolves CID 288888, returns 2 items & HasMore=true
-	page1, err := a.ListDir(context.Background(), plugin.ListDirRequest{
-		Path:     "/Movies/SciFi",
-		PageSize: 2,
-	})
-	if err != nil {
-		t.Fatalf("ListDir page 1 failed: %v", err)
-	}
-	if len(page1.Entries) != 2 || !page1.HasMore || page1.NextCursor != "2" {
-		t.Fatalf("unexpected page1 response: %+v", page1)
-	}
-	if !page1.Entries[0].IsDir || page1.Entries[0].FileID != "288889" {
-		t.Fatalf("expected first entry to be dir with CID 288889, got %+v", page1.Entries[0])
-	}
-	if page1.Entries[1].IsDir || page1.Entries[1].FileID != "pc_blade_runner" {
-		t.Fatalf("expected file entry FileID=PickCode, got %+v", page1.Entries[1])
-	}
-
-	// Page 2 with numeric cursor
-	page2, err := a.ListDir(context.Background(), plugin.ListDirRequest{
-		Path:     "/999111",
-		Cursor:   page1.NextCursor,
-		PageSize: 2,
-	})
-	if err != nil {
-		t.Fatalf("ListDir page 2 failed: %v", err)
-	}
-	if len(page2.Entries) != 1 || page2.HasMore || page2.Entries[0].FileID != "pc_dune_2024" {
-		t.Fatalf("unexpected page2 response: %+v", page2)
-	}
-
-	// GetPlayURL with pickcode + headers check
-	playResp, err := a.GetPlayURL(context.Background(), plugin.GetPlayURLRequest{
-		FileID: "pc_dune_2024",
-	})
-	if err != nil {
-		t.Fatalf("GetPlayURL failed: %v", err)
-	}
-	if playResp.URL != "https://cdnfhnfile.115.com/dl/pc_dune_2024" {
-		t.Fatalf("unexpected play URL: %q", playResp.URL)
-	}
-	if playResp.Mode != "proxy" || playResp.Headers["User-Agent"] != driver.UA115Browser {
-		t.Fatalf("unexpected proxy/UA settings: mode=%q headers=%v", playResp.Mode, playResp.Headers)
-	}
-
-	// GetPlayURL with numeric file ID triggers GetFile lookup -> pickcode
-	playByFID, err := a.GetPlayURL(context.Background(), plugin.GetPlayURLRequest{
-		FileID: "5001",
-	})
-	if err != nil {
-		t.Fatalf("GetPlayURL by numeric file_id failed: %v", err)
-	}
-	if playByFID.URL != "https://cdnfhnfile.115.com/dl/pc_resolved_by_fid" {
-		t.Fatalf("expected numeric file_id resolved to pc_resolved_by_fid, got %q", playByFID.URL)
-	}
-
-	// L2 Search
-	searchResp, err := a.Search(context.Background(), plugin.SearchRequest{
-		Keyword:   "Interstellar",
-		MediaType: "movie",
-	})
-	if err != nil {
-		t.Fatalf("Search failed: %v", err)
-	}
-	if len(searchResp.Items) != 1 || searchResp.Items[0].ResourceID != "pc_interstellar" {
-		t.Fatalf("unexpected search response: %+v", searchResp)
-	}
-
-	// L2 AddOffline + TaskStatus
-	offResp, err := a.AddOffline(context.Background(), plugin.AddOfflineRequest{
-		Resource: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
-	})
-	if err != nil {
-		t.Fatalf("AddOffline failed: %v", err)
-	}
-	if offlineSavedCID != "288888" || offResp.TaskID != "hash_abc123" {
-		t.Fatalf("unexpected AddOffline result: cid=%q resp=%+v", offlineSavedCID, offResp)
-	}
-
-	doneStatus, err := a.TaskStatus(context.Background(), plugin.TaskStatusRequest{TaskID: "hash_abc123"})
-	if err != nil {
-		t.Fatalf("TaskStatus done failed: %v", err)
-	}
-	if doneStatus.State != "completed" || doneStatus.ProgressPct != 100 {
-		t.Fatalf("unexpected done status: %+v", doneStatus)
-	}
-
-	runStatus, err := a.TaskStatus(context.Background(), plugin.TaskStatusRequest{TaskID: "hash_running"})
-	if err != nil {
-		t.Fatalf("TaskStatus running failed: %v", err)
-	}
-	if runStatus.State != "running" || runStatus.ProgressPct != 42.5 {
-		t.Fatalf("unexpected running status: %+v", runStatus)
-	}
-
-	if len(seenQueries) == 0 {
-		t.Fatalf("expected real 115driver HTTP calls to hit mock transport")
+	hl, err = p.Health(ctx)
+	if err != nil || !hl.Healthy || hl.Message != "rate_limited" || hl.RateLimitResetUnix <= now.Unix() {
+		t.Fatalf("expected rate_limited health with reset unix, got %+v err=%v", hl, err)
 	}
 }
 
-func TestPan115QRCodeAuthFlow(t *testing.T) {
-	pollStage := 0
-	mockRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		switch {
-		case req.URL.Host == "qrcodeapi.115.com" && strings.Contains(req.URL.Path, "/token"):
-			return jsonHTTPResponse(http.StatusOK, map[string]any{
-				"state": 1,
-				"data": map[string]any{
-					"uid":    "qr_uid_001",
-					"time":   1700000000,
-					"sign":   "qr_sign_001",
-					"qrcode": "https://115.com/scan/qr_uid_001",
-				},
-			}), nil
-
-		case req.URL.Host == "qrcodeapi.115.com" && strings.Contains(req.URL.Path, "/get/status/"):
-			pollStage++
-			switch pollStage {
-			case 1:
-				return jsonHTTPResponse(http.StatusOK, map[string]any{
-					"state": 1,
-					"data":  map[string]any{"status": 0, "msg": "waiting"},
-				}), nil
-			case 2:
-				return jsonHTTPResponse(http.StatusOK, map[string]any{
-					"state": 1,
-					"data":  map[string]any{"status": 1, "msg": "scanned"},
-				}), nil
-			default:
-				return jsonHTTPResponse(http.StatusOK, map[string]any{
-					"state": 1,
-					"data":  map[string]any{"status": 2, "msg": "allowed"},
-				}), nil
-			}
-
-		case req.URL.Host == "passportapi.115.com" && strings.Contains(req.URL.Path, "/login/qrcode"):
-			return jsonHTTPResponse(http.StatusOK, map[string]any{
-				"state": 1,
-				"data": map[string]any{
-					"user_id":   987654,
-					"user_name": "Tester115",
-					"cookie": map[string]any{
-						"UID":  "987654_A1_1700000000",
-						"CID":  "new_cid",
-						"SEID": "new_seid",
-						"KID":  "new_kid",
-					},
-				},
-			}), nil
-
-		case req.URL.Host == "my.115.com" && req.URL.Query().Get("ac") == "status":
-			return jsonHTTPResponse(http.StatusOK, map[string]any{"state": true}), nil
-
-		default:
-			t.Fatalf("unexpected QR HTTP call: %s %s", req.Method, req.URL.String())
-			return nil, nil
-		}
-	})
-
-	a := newPan115Adapter()
-	a.httpFactory = func(timeout ...time.Duration) *http.Client {
-		return &http.Client{Transport: mockRT, Timeout: 10 * time.Second}
+func TestListDirPaginationAndWatchChanges(t *testing.T) {
+	mock := newMock115Backend()
+	mock.dirCIDs["/Movies"] = "cid-movies"
+	mock.dirs["0"] = []driver.File{
+		{FileID: "cid-movies", Name: "Movies", IsDirectory: true, UpdateTime: time.Unix(1700000010, 0)},
 	}
-	if err := a.Configure(context.Background(), map[string]string{}); err != nil {
-		t.Fatalf("Configure empty cookie failed: %v", err)
+	mock.dirs["cid-movies"] = []driver.File{
+		{FileID: "cid-sub", Name: "Sub", IsDirectory: true, UpdateTime: time.Unix(1700000020, 0)},
+		{FileID: "f2", PickCode: "pc-b", Name: "Bravo.mp4", Size: 200, Sha1: "sha-b", UpdateTime: time.Unix(1700000030, 0)},
+		{FileID: "f1", PickCode: "pc-a", Name: "Alpha.mkv", Size: 100, Sha1: "sha-a", UpdateTime: time.Unix(1700000040, 0)},
+	}
+	mock.dirs["cid-sub"] = []driver.File{
+		{FileID: "f3", PickCode: "pc-c", Name: "Charlie.mkv", Size: 300, Sha1: "sha-c", UpdateTime: time.Unix(1700000050, 0)},
 	}
 
-	startResp, err := a.StartQRAuth(context.Background(), plugin.QRAuthStartRequest{App: "web"})
+	p, _ := newTestPlugin(mock)
+	ctx := context.Background()
+	if err := p.Configure(ctx, map[string]string{"cookie": "UID=1; CID=2; SEID=3"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Page 1 (PageSize=2): sorted dirs first ("Sub"), then "Alpha.mkv".
+	p1, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/Movies", PageSize: 2})
 	if err != nil {
-		t.Fatalf("StartQRAuth failed: %v", err)
+		t.Fatalf("ListDir p1 failed: %v", err)
 	}
-	if startResp.SessionID != "qr_uid_001" || !strings.HasPrefix(startResp.QRCodeImage, "data:image/png;base64,") {
-		t.Fatalf("unexpected StartQRAuth response: %+v", startResp)
+	if !p1.HasMore || p1.NextCursor == "" || p1.ChangeCursor == "" || len(p1.Entries) != 2 {
+		t.Fatalf("unexpected page 1 metadata: %+v", p1)
 	}
-
-	p1, err := a.PollQRAuth(context.Background(), plugin.QRAuthPollRequest{SessionID: startResp.SessionID})
-	if err != nil || p1.State != "waiting" {
-		t.Fatalf("expected waiting on poll 1, got %+v err=%v", p1, err)
+	if !p1.Entries[0].IsDir || p1.Entries[0].Name != "Sub" {
+		t.Fatalf("expected dir first, got %+v", p1.Entries[0])
 	}
-
-	p2, err := a.PollQRAuth(context.Background(), plugin.QRAuthPollRequest{SessionID: startResp.SessionID})
-	if err != nil || p2.State != "scanned" {
-		t.Fatalf("expected scanned on poll 2, got %+v err=%v", p2, err)
+	if p1.Entries[1].RemoteRef != "pc-a" || p1.Entries[1].MimeType != "video/x-matroska" {
+		t.Fatalf("unexpected file entry 1: %+v", p1.Entries[1])
 	}
 
-	p3, err := a.PollQRAuth(context.Background(), plugin.QRAuthPollRequest{SessionID: startResp.SessionID})
-	if err != nil || p3.State != "confirmed" {
-		t.Fatalf("expected confirmed on poll 3, got %+v err=%v", p3, err)
+	// Page 2: "Bravo.mp4".
+	p2, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/Movies", Cursor: p1.NextCursor, PageSize: 2})
+	if err != nil {
+		t.Fatalf("ListDir p2 failed: %v", err)
 	}
-	gotCookie := p3.ConfigUpdates["cookie"]
-	if !strings.Contains(gotCookie, "UID=987654_A1_1700000000") || !strings.Contains(gotCookie, "SEID=new_seid") {
-		t.Fatalf("expected valid cookie in ConfigUpdates, got %q", gotCookie)
+	if p2.HasMore || len(p2.Entries) != 1 || p2.Entries[0].Name != "Bravo.mp4" || p2.Entries[0].MimeType != "video/mp4" {
+		t.Fatalf("unexpected page 2: %+v", p2)
 	}
 
-	if ok, msg := a.Health(context.Background()); !ok || msg != "ok" {
-		t.Fatalf("expected Health ok immediately after QR login, got ok=%v msg=%q", ok, msg)
+	// Simulate BFS crawl visiting subdir "/Movies/Sub" before WatchChanges.
+	pSub, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/Movies/Sub", PageSize: 200})
+	if err != nil || len(pSub.Entries) != 1 || pSub.Entries[0].Name != "Charlie.mkv" {
+		t.Fatalf("ListDir subdir failed: %+v err=%v", pSub, err)
+	}
+
+	// WatchChanges with empty or unknown cursor -> ResetRequired:true.
+	wcReset, err := p.WatchChanges(ctx, pluginv2.WatchChangesRequest{RootPath: "/Movies", Cursor: ""})
+	if err != nil || !wcReset.ResetRequired {
+		t.Fatalf("expected ResetRequired for empty cursor, got %+v err=%v", wcReset, err)
+	}
+	wcUnknown, err := p.WatchChanges(ctx, pluginv2.WatchChangesRequest{RootPath: "/Movies", Cursor: "unknown-cursor"})
+	if err != nil || !wcUnknown.ResetRequired {
+		t.Fatalf("expected ResetRequired for unknown cursor, got %+v err=%v", wcUnknown, err)
+	}
+
+	// Mutate backend: modify Alpha.mkv, delete Bravo.mp4, add Delta.mkv in Sub.
+	mock.mu.Lock()
+	mock.dirs["cid-movies"] = []driver.File{
+		{FileID: "cid-sub", Name: "Sub", IsDirectory: true, UpdateTime: time.Unix(1700000020, 0)},
+		{FileID: "f1", PickCode: "pc-a", Name: "Alpha.mkv", Size: 150, Sha1: "sha-a2", UpdateTime: time.Unix(1700000099, 0)},
+	}
+	mock.dirs["cid-sub"] = []driver.File{
+		{FileID: "f3", PickCode: "pc-c", Name: "Charlie.mkv", Size: 300, Sha1: "sha-c", UpdateTime: time.Unix(1700000050, 0)},
+		{FileID: "f4", PickCode: "pc-d", Name: "Delta.mkv", Size: 400, Sha1: "sha-d", UpdateTime: time.Unix(1700000080, 0)},
+	}
+	mock.mu.Unlock()
+
+	wc, err := p.WatchChanges(ctx, pluginv2.WatchChangesRequest{RootPath: "/Movies", Cursor: p1.ChangeCursor})
+	if err != nil || wc.ResetRequired || wc.NextCursor == "" {
+		t.Fatalf("WatchChanges failed: %+v err=%v", wc, err)
+	}
+	if len(wc.Changes) != 3 {
+		t.Fatalf("expected 3 changes (delete pc-b, upsert pc-a, upsert pc-d), got %d: %+v", len(wc.Changes), wc.Changes)
+	}
+
+	// Calling WatchChanges again with NextCursor and no new changes should return 0 changes.
+	wc2, err := p.WatchChanges(ctx, pluginv2.WatchChangesRequest{RootPath: "/Movies", Cursor: wc.NextCursor})
+	if err != nil || len(wc2.Changes) != 0 {
+		t.Fatalf("expected 0 changes on second poll, got %+v err=%v", wc2, err)
+	}
+}
+
+func TestResolveStreamModesAndErrors(t *testing.T) {
+	mock := newMock115Backend()
+	p, now := newTestPlugin(mock)
+	ctx := context.Background()
+
+	if err := p.Configure(ctx, map[string]string{
+		"cookie":     "UID=1; CID=2; SEID=3",
+		"user_agent": "CustomUA/1.0",
+		"mode":       pluginv2.DeliveryModeProxy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default mode (proxy) and explicit t= expiry.
+	rs1, err := p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{RemoteRef: "pc-movie"})
+	if err != nil {
+		t.Fatalf("ResolveStream failed: %v", err)
+	}
+	if rs1.DeliveryMode != pluginv2.DeliveryModeProxy ||
+		rs1.StreamKind != pluginv2.StreamKindOriginal ||
+		rs1.ExpiresAtUnix != 4102444800 ||
+		rs1.Headers["User-Agent"] != "CustomUA/1.0" ||
+		rs1.Headers["Cookie"] != "acw_tc=demo123" ||
+		rs1.ContentType != "video/x-matroska" {
+		t.Fatalf("unexpected ResolveStream proxy response: %+v", rs1)
+	}
+
+	// PreferredMode redirect + fallback expiry when URL has no t=.
+	mock.mu.Lock()
+	mock.downloadFn = func(pickCode, _ string) (*driver.DownloadInfo, error) {
+		return &driver.DownloadInfo{
+			FileName: "clip.mp4",
+			FileSize: 4096,
+			PickCode: pickCode,
+			Url:      driver.FileDownloadUrl{Url: "https://cdn.115cdn.net/dl/no-ts", Valid: true},
+		}, nil
+	}
+	mock.mu.Unlock()
+
+	rs2, err := p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{
+		RemoteRef:     "pc-clip",
+		PreferredMode: pluginv2.DeliveryModeRedirect,
+	})
+	if err != nil {
+		t.Fatalf("ResolveStream redirect failed: %v", err)
+	}
+	if rs2.DeliveryMode != pluginv2.DeliveryModeRedirect || rs2.ExpiresAtUnix != now.Unix()+1800 {
+		t.Fatalf("unexpected ResolveStream redirect response: %+v", rs2)
+	}
+
+	// Risk-control error -> codes.ResourceExhausted + Health reports RateLimitResetUnix.
+	mock.mu.Lock()
+	mock.downloadFn = func(_, _ string) (*driver.DownloadInfo, error) {
+		return nil, errors.New("触发 115 风控限流 429")
+	}
+	mock.mu.Unlock()
+
+	_, err = p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{RemoteRef: "pc-clip"})
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted, got %v", err)
+	}
+	hl, hErr := p.Health(ctx)
+	if hErr != nil || !hl.Healthy || hl.Message != "rate_limited" || hl.RateLimitResetUnix <= now.Unix() {
+		t.Fatalf("expected Health rate_limited after risk control error, got %+v err=%v", hl, hErr)
+	}
+}
+
+func TestTransferLifecycleAndArtifacts(t *testing.T) {
+	mock := newMock115Backend()
+	mock.dirCIDs["/Downloads"] = "cid-dl"
+	mock.files["file-single"] = &driver.File{
+		FileID:      "file-single",
+		PickCode:    "pc-single",
+		Name:        "Dune.2021.mkv",
+		Size:        10 << 30,
+		IsDirectory: false,
+	}
+	mock.files["dir-show"] = &driver.File{
+		FileID:      "dir-show",
+		Name:        "Andor.S01",
+		IsDirectory: true,
+	}
+	mock.dirs["dir-show"] = []driver.File{
+		{FileID: "nfo-1", PickCode: "pc-nfo", Name: "poster.nfo", Size: 512, IsDirectory: false},
+		{FileID: "ep-1", PickCode: "pc-ep1", Name: "Andor.S01E01.mkv", Size: 2 << 30, IsDirectory: false},
+		{FileID: "ep-2", PickCode: "pc-ep2", Name: "Andor.S01E02.mkv", Size: 3 << 30, IsDirectory: false},
+	}
+
+	p, _ := newTestPlugin(mock)
+	ctx := context.Background()
+	if err := p.Configure(ctx, map[string]string{
+		"cookie":          "UID=1; CID=2; SEID=3",
+		"offline_dir_cid": "999",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Submit with explicit TargetDir path.
+	sub1, err := p.SubmitTransfer(ctx, pluginv2.SubmitTransferRequest{
+		WorkID:        "work-1",
+		ResourceToken: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+		TargetDir:     "/Downloads",
+	})
+	if err != nil || sub1.TransferID != "hash-001" || sub1.State != pluginv2.TransferStateQueued {
+		t.Fatalf("SubmitTransfer failed: %+v err=%v", sub1, err)
+	}
+	if len(mock.submittedDirs) != 1 || mock.submittedDirs[0] != "cid-dl" {
+		t.Fatalf("expected saveDir cid-dl, got %v", mock.submittedDirs)
+	}
+
+	// Duplicate magnet submission when 115 returns ErrOfflineTaskExisted should succeed idempotently.
+	btih := "0123456789abcdef0123456789abcdef01234567"
+	mock.mu.Lock()
+	mock.addOfflineFn = func(_ []string, _ string) ([]string, error) {
+		return nil, driver.ErrOfflineTaskExisted
+	}
+	mock.mu.Unlock()
+	subDup, err := p.SubmitTransfer(ctx, pluginv2.SubmitTransferRequest{
+		WorkID:        "work-dup",
+		ResourceToken: "magnet:?xt=urn:btih:" + btih,
+	})
+	if err != nil || subDup.TransferID != btih {
+		t.Fatalf("expected idempotent BTIH transferID %q, got %+v err=%v", btih, subDup, err)
+	}
+	if mock.submittedDirs[1] != "999" {
+		t.Fatalf("expected fallback offline_dir_cid=999, got %s", mock.submittedDirs[1])
+	}
+
+	// Queued -> Running -> Failed -> Completed single file -> Completed folder.
+	mock.mu.Lock()
+	mock.offlinePages[1] = driver.OfflineTaskResp{
+		PageCount: 1,
+		Tasks: []*driver.OfflineTask{
+			{InfoHash: "hash-001", Name: "Dune", Status: 1, Percent: 45},
+			{InfoHash: "hash-fail", Name: "Broken", Status: -1, Percent: 10},
+			{InfoHash: "hash-show", Name: "Andor.S01", Status: 2, Percent: 100, FileId: "dir-show"},
+		},
+	}
+	mock.mu.Unlock()
+
+	tsRun, err := p.GetTransferStatus(ctx, pluginv2.GetTransferStatusRequest{TransferID: "hash-001"})
+	if err != nil || tsRun.State != pluginv2.TransferStateRunning || tsRun.WorkID != "work-1" || tsRun.ProgressPct != 45 {
+		t.Fatalf("unexpected running transfer status: %+v err=%v", tsRun, err)
+	}
+
+	tsFail, err := p.GetTransferStatus(ctx, pluginv2.GetTransferStatusRequest{TransferID: "hash-fail"})
+	if err != nil || tsFail.State != pluginv2.TransferStateFailed || tsFail.ErrorCode == "" {
+		t.Fatalf("unexpected failed transfer status: %+v err=%v", tsFail, err)
+	}
+
+	// Update hash-001 to completed single file.
+	mock.mu.Lock()
+	mock.offlinePages[1].Tasks[0] = &driver.OfflineTask{
+		InfoHash: "hash-001", Name: "Dune", Status: 2, Percent: 100, FileId: "file-single",
+	}
+	mock.mu.Unlock()
+	tsSingle, err := p.GetTransferStatus(ctx, pluginv2.GetTransferStatusRequest{TransferID: "hash-001"})
+	if err != nil || tsSingle.State != pluginv2.TransferStateCompleted || tsSingle.RemoteRef != "pc-single" || len(tsSingle.Artifacts) != 1 {
+		t.Fatalf("unexpected completed single-file transfer: %+v err=%v", tsSingle, err)
+	}
+
+	// Folder transfer should filter out .nfo and pick largest video ("pc-ep2") as primary RemoteRef while returning both episodes.
+	tsShow, err := p.GetTransferStatus(ctx, pluginv2.GetTransferStatusRequest{TransferID: "hash-show"})
+	if err != nil || tsShow.State != pluginv2.TransferStateCompleted || tsShow.RemoteRef != "pc-ep2" || len(tsShow.Artifacts) != 2 {
+		t.Fatalf("unexpected completed folder transfer: %+v err=%v", tsShow, err)
+	}
+
+	// CancelTransfer.
+	ct, err := p.CancelTransfer(ctx, pluginv2.CancelTransferRequest{TransferID: "hash-001"})
+	if err != nil || !ct.Canceled || ct.State != pluginv2.TransferStateCanceled {
+		t.Fatalf("CancelTransfer failed: %+v err=%v", ct, err)
+	}
+	if len(mock.deletedHashes) != 1 || mock.deletedHashes[0][0] != "hash-001" {
+		t.Fatalf("expected DeleteOfflineTasks called with hash-001, got %v", mock.deletedHashes)
+	}
+}
+
+func TestQRAuthLifecycle(t *testing.T) {
+	mock := newMock115Backend()
+	mock.dirs["0"] = []driver.File{
+		{FileID: "f1", PickCode: "pc-1", Name: "Ready.mkv", Size: 100},
+	}
+	mock.qrStatuses = []*driver.QRCodeStatus{
+		{Status: 0},
+		{Status: 1},
+		{Status: 2},
+	}
+
+	p, _ := newTestPlugin(mock)
+	ctx := context.Background()
+	if err := p.Configure(ctx, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+
+	startResp, err := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{App: "tv"})
+	if err != nil || startResp.SessionID != "qr-uid-1" || !strings.HasPrefix(startResp.QRCodeImage, "data:image/png;base64,") {
+		t.Fatalf("QRAuthStart failed: %+v err=%v", startResp, err)
+	}
+
+	pWait, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: startResp.SessionID})
+	if err != nil || pWait.State != pluginv2.QRAuthStateWaiting {
+		t.Fatalf("expected waiting state, got %+v err=%v", pWait, err)
+	}
+
+	pScan, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: startResp.SessionID})
+	if err != nil || pScan.State != pluginv2.QRAuthStateScanned {
+		t.Fatalf("expected scanned state, got %+v err=%v", pScan, err)
+	}
+
+	pDone, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: startResp.SessionID})
+	if err != nil || pDone.State != pluginv2.QRAuthStateConfirmed || pDone.ConfigUpdates["cookie"] == "" {
+		t.Fatalf("expected confirmed state with cookie, got %+v err=%v", pDone, err)
+	}
+	if mock.qrAppSeen != driver.LoginAppTV {
+		t.Fatalf("expected LoginAppTV passed to QRCodeLoginWithApp, got %q", mock.qrAppSeen)
+	}
+
+	// Immediately usable after QR confirmation without requiring separate Configure call.
+	ld, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/"})
+	if err != nil || len(ld.Entries) != 1 || ld.Entries[0].RemoteRef != "pc-1" {
+		t.Fatalf("expected ListDir to work immediately after QRAuth confirmed, got %+v err=%v", ld, err)
+	}
+
+	// Expired and canceled sessions.
+	mock.mu.Lock()
+	mock.qrSession = &driver.QRCodeSession{UID: "qr-exp", QrcodeContent: "https://115.com/scan?uid=qr-exp"}
+	mock.qrStatuses = []*driver.QRCodeStatus{{Status: -1}}
+	mock.qrStatusIdx = 0
+	mock.mu.Unlock()
+	sExp, _ := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{})
+	pExp, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: sExp.SessionID})
+	if err != nil || pExp.State != pluginv2.QRAuthStateExpired {
+		t.Fatalf("expected expired state, got %+v err=%v", pExp, err)
+	}
+
+	mock.mu.Lock()
+	mock.qrSession = &driver.QRCodeSession{UID: "qr-can", QrcodeContent: "https://115.com/scan?uid=qr-can"}
+	mock.qrStatuses = []*driver.QRCodeStatus{{Status: -2}}
+	mock.qrStatusIdx = 0
+	mock.mu.Unlock()
+	sCan, _ := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{})
+	pCan, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: sCan.SessionID})
+	if err != nil || pCan.State != pluginv2.QRAuthStateCanceled {
+		t.Fatalf("expected canceled state, got %+v err=%v", pCan, err)
+	}
+}
+
+func TestUDSGRPCRoundTrip(t *testing.T) {
+	mock := newMock115Backend()
+	mock.dirs["0"] = []driver.File{
+		{FileID: "f1", PickCode: "pc-1", Name: "Movie.mkv", Size: 1024, UpdateTime: time.Unix(1700000010, 0)},
+	}
+	mock.qrStatuses = []*driver.QRCodeStatus{{Status: 2}}
+	mock.files["f-done"] = &driver.File{FileID: "f-done", PickCode: "pc-done", Name: "Movie.mkv", Size: 1024}
+	mock.offlinePages[1] = driver.OfflineTaskResp{
+		PageCount: 1,
+		Tasks:     []*driver.OfflineTask{{InfoHash: "hash-001", Name: "Movie", Status: 2, Percent: 100, FileId: "f-done"}},
+	}
+
+	p, _ := newTestPlugin(mock)
+	srv, err := pluginv2.NewServer(pan115Manifest(), p)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	defer srv.Stop()
+
+	sockDir, err := os.MkdirTemp("/tmp", "p115-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "p.sock")
+
+	lis, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+	go func() { _ = srv.Serve(lis) }()
+
+	cli, err := pluginv2.Dial(sock)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Reject legacy v1.2 handshake.
+	if _, err := cli.Handshake(ctx, pluginv2.HandshakeRequest{CoreVersion: "2.0.0", ContractVersion: "1.2"}); err == nil {
+		t.Fatalf("expected 1.2 handshake to be rejected")
+	}
+
+	// Accept v2.0 handshake without cookie (QR auth readiness).
+	hs, err := cli.Handshake(ctx, pluginv2.HandshakeRequest{
+		CoreVersion:     "2.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Config:          map[string]string{},
+	})
+	if err != nil || hs.PluginID != pluginIDPan115 || hs.ContractVersion != pluginv2.ContractVersion {
+		t.Fatalf("Handshake failed: %+v err=%v", hs, err)
+	}
+
+	hl, err := cli.Health(ctx)
+	if err != nil || !hl.Healthy || hl.Message != "awaiting_auth" {
+		t.Fatalf("unexpected initial Health: %+v err=%v", hl, err)
+	}
+
+	qrStart, err := cli.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{})
+	if err != nil {
+		t.Fatalf("QRAuthStart failed: %v", err)
+	}
+	qrPoll, err := cli.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: qrStart.SessionID})
+	if err != nil || qrPoll.State != pluginv2.QRAuthStateConfirmed {
+		t.Fatalf("QRAuthPoll failed: %+v err=%v", qrPoll, err)
+	}
+
+	ld, err := cli.ListDir(ctx, pluginv2.ListDirRequest{Path: "/"})
+	if err != nil || len(ld.Entries) != 1 || ld.ChangeCursor == "" {
+		t.Fatalf("ListDir failed: %+v err=%v", ld, err)
+	}
+
+	wc, err := cli.WatchChanges(ctx, pluginv2.WatchChangesRequest{RootPath: "/", Cursor: ld.ChangeCursor})
+	if err != nil || wc.ResetRequired {
+		t.Fatalf("WatchChanges failed: %+v err=%v", wc, err)
+	}
+
+	rs, err := cli.ResolveStream(ctx, pluginv2.ResolveStreamRequest{RemoteRef: ld.Entries[0].RemoteRef})
+	if err != nil || rs.DeliveryMode != pluginv2.DeliveryModeProxy || !strings.Contains(rs.URL, "pc-1") {
+		t.Fatalf("ResolveStream failed: %+v err=%v", rs, err)
+	}
+
+	st, err := cli.SubmitTransfer(ctx, pluginv2.SubmitTransferRequest{
+		WorkID:        "w1",
+		ResourceToken: fmt.Sprintf("https://example.com/%d.torrent", 1),
+	})
+	if err != nil || st.TransferID != "hash-001" {
+		t.Fatalf("SubmitTransfer failed: %+v err=%v", st, err)
+	}
+	ts, err := cli.GetTransferStatus(ctx, pluginv2.GetTransferStatusRequest{TransferID: st.TransferID})
+	if err != nil || ts.State != pluginv2.TransferStateCompleted || ts.RemoteRef != "pc-done" {
+		t.Fatalf("GetTransferStatus failed: %+v err=%v", ts, err)
+	}
+	ct, err := cli.CancelTransfer(ctx, pluginv2.CancelTransferRequest{TransferID: st.TransferID})
+	if err != nil || !ct.Canceled {
+		t.Fatalf("CancelTransfer failed: %+v err=%v", ct, err)
+	}
+
+	// Undeclared slots must return codes.Unimplemented.
+	if _, err := cli.SearchCatalog(ctx, pluginv2.SearchCatalogRequest{Query: "Dune"}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("expected Unimplemented for SearchCatalog, got %v", err)
+	}
+	if _, err := cli.ResolveCandidates(ctx, pluginv2.ResolveCandidatesRequest{Title: "Dune"}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("expected Unimplemented for ResolveCandidates, got %v", err)
 	}
 }

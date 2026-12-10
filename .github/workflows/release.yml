@@ -26,8 +26,10 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run unit tests
-        run: go test -count=1 ./...
+      - name: Run static analysis and tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
 
       - name: Build and package plugins (${{ matrix.arch }})
         env:
@@ -40,9 +42,15 @@ jobs:
           # Host-native binary for --print-manifest
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-host ./plugins/openlist
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-host ./plugins/pan115
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-host ./plugins/qbittorrent
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-host ./plugins/transmission
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-host ./plugins/aria2
 
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-plugin ./plugins/openlist
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-plugin ./plugins/pan115
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-plugin ./plugins/qbittorrent
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-plugin ./plugins/transmission
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-plugin ./plugins/aria2
 
           ./bin/openlist-host --print-manifest > dist/manifest.json
           OL_VER="$(jq -r '.version' dist/manifest.json)"
@@ -55,6 +63,24 @@ jobs:
           cp bin/pan115-plugin dist/pan115-plugin
           tar -czf "dist/yijie-pan115-storage-${P115_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json pan115-plugin
           rm -f dist/manifest.json dist/pan115-plugin
+
+          ./bin/qbittorrent-host --print-manifest > dist/manifest.json
+          QB_VER="$(jq -r '.version' dist/manifest.json)"
+          cp bin/qbittorrent-plugin dist/qbittorrent-plugin
+          tar -czf "dist/yijie-qbittorrent-transfer-${QB_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json qbittorrent-plugin
+          rm -f dist/manifest.json dist/qbittorrent-plugin
+
+          ./bin/transmission-host --print-manifest > dist/manifest.json
+          TR_VER="$(jq -r '.version' dist/manifest.json)"
+          cp bin/transmission-plugin dist/transmission-plugin
+          tar -czf "dist/yijie-transmission-transfer-${TR_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json transmission-plugin
+          rm -f dist/manifest.json dist/transmission-plugin
+
+          ./bin/aria2-host --print-manifest > dist/manifest.json
+          A2_VER="$(jq -r '.version' dist/manifest.json)"
+          cp bin/aria2-plugin dist/aria2-plugin
+          tar -czf "dist/yijie-aria2-transfer-${A2_VER}-linux-${TARGET_ARCH}.tar.gz" -C dist manifest.json aria2-plugin
+          rm -f dist/manifest.json dist/aria2-plugin
 
       - name: Upload packaged plugins
         uses: actions/upload-artifact@v4
@@ -74,8 +100,15 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*.tar.gz
+          files: |
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS.txt
           generate_release_notes: true

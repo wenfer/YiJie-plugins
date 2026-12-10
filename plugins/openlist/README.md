@@ -1,20 +1,24 @@
-# YiJie OpenList 桥接插件
+# OpenList 网盘桥接插件 (`openlist-bridge`)
 
 - **插件 ID**：`openlist-bridge`
-- **契约版本**：`1.2`（`L1.ListDir`、`L1.GetPlayURL`）
-- **支持平台**：`linux/amd64`、`linux/arm64`
+- **版本**：`2.0.0`（`yijie.plugin.v2`）
+- **能力槽位**：`storage`
 
-## 使用说明
+## 配置项
 
-1. 插件仅连接用户自行搭建的 OpenList 服务（`base_url`），支持用户名密码或令牌认证。
-2. 所有出站请求均通过主服务出站代理，受插件 `network_domains` 与主服务局域网主机白名单约束；若 OpenList 部署在自定义域名或局域网 IP，需在 `manifest.json` 权限白名单及主服务系统设置中放行对应地址。
+| 键 | 说明 | 示例 |
+|---|---|---|
+| `base_url` | 自建 OpenList 实例地址 | `http://192.168.1.10:5244` |
+| `username` / `password` | 登录账号密码（与 `token` 二选一） | — |
+| `token` | 静态访问令牌（填写后优先使用） | — |
+| `root_path` | 挂载根目录路径 | `/` |
+| `mode` | 交付模式：`redirect`（默认）或 `proxy` | `redirect` |
+| `ttl_sec` | 直链有效期（秒），默认 `300` | `300` |
 
-## 构建与打包
+> 若 OpenList 部署在局域网 IP 或内网域名，请在 YiJie 系统设置的「局域网白名单」中放行对应主机名/IP。
+
+## 构建打包
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/openlist-plugin ./plugins/openlist
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/openlist-plugin-arm64 ./plugins/openlist
-
-./bin/openlist-plugin --print-manifest > manifest.json
-tar -czf yijie-openlist-bridge-0.4.0-linux-amd64.tar.gz manifest.json -C bin openlist-plugin
+make package-openlist
 ```

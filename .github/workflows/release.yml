@@ -133,16 +133,28 @@ jobs:
     if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate checksums
+      - name: Generate registry.json and checksums
         run: |
-          cd artifacts
-          sha256sum *.tar.gz > SHA256SUMS.txt
+          go run ./cmd/gen-registry \
+            -dir artifacts \
+            -release "${{ needs.version.outputs.version }}" \
+            -repo "${{ github.repository }}" \
+            -out artifacts/registry.json \
+            -sums artifacts/SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -152,5 +164,6 @@ jobs:
           target_commitish: ${{ github.sha }}
           files: |
             artifacts/*.tar.gz
+            artifacts/registry.json
             artifacts/SHA256SUMS.txt
           generate_release_notes: true

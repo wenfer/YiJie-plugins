@@ -83,6 +83,7 @@ package-aria2:
 	rm -f dist/manifest.json dist/aria2-plugin
 
 package-all: package-openlist package-pan115 package-qbittorrent package-transmission package-aria2
+	go run ./cmd/gen-registry -dir dist -release "$(VERSION)" -out dist/registry.json -sums dist/SHA256SUMS.txt
 
 clean:
 	rm -rf bin dist

@@ -7,24 +7,24 @@ all: package-all
 
 build:
 	@mkdir -p bin
-	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin ./plugins/openlist
-	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin ./plugins/pan115
-	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin ./plugins/qbittorrent
-	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin ./plugins/transmission
-	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin ./plugins/aria2
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin ./plugins/datasource/openlist
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin ./plugins/datasource/pan115
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin ./plugins/downloader/qbittorrent
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin ./plugins/downloader/transmission
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin ./plugins/downloader/aria2
 
 cross-build:
 	@mkdir -p bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin-linux-amd64 ./plugins/openlist
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin-linux-arm64 ./plugins/openlist
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin-linux-amd64 ./plugins/pan115
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin-linux-arm64 ./plugins/pan115
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin-linux-amd64 ./plugins/qbittorrent
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin-linux-arm64 ./plugins/qbittorrent
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin-linux-amd64 ./plugins/transmission
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin-linux-arm64 ./plugins/transmission
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin-linux-amd64 ./plugins/aria2
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin-linux-arm64 ./plugins/aria2
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin-linux-amd64 ./plugins/datasource/openlist
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin-linux-arm64 ./plugins/datasource/openlist
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin-linux-amd64 ./plugins/datasource/pan115
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin-linux-arm64 ./plugins/datasource/pan115
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin-linux-amd64 ./plugins/downloader/qbittorrent
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin-linux-arm64 ./plugins/downloader/qbittorrent
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin-linux-amd64 ./plugins/downloader/transmission
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin-linux-arm64 ./plugins/downloader/transmission
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin-linux-amd64 ./plugins/downloader/aria2
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin-linux-arm64 ./plugins/downloader/aria2
 
 test:
 	go test -race -count=1 ./...
@@ -34,9 +34,9 @@ vet:
 
 package-openlist:
 	@mkdir -p dist bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin ./plugins/openlist
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin-arm64 ./plugins/openlist
-	go run -ldflags "$(LDFLAGS)" ./plugins/openlist --print-manifest > dist/manifest.json
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin ./plugins/datasource/openlist
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin-arm64 ./plugins/datasource/openlist
+	go run -ldflags "$(LDFLAGS)" ./plugins/datasource/openlist --print-manifest > dist/manifest.json
 	tar -czf dist/yijie-openlist-bridge-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin openlist-plugin
 	cp bin/openlist-plugin-arm64 dist/openlist-plugin
 	tar -czf dist/yijie-openlist-bridge-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json openlist-plugin
@@ -44,9 +44,9 @@ package-openlist:
 
 package-pan115:
 	@mkdir -p dist bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin ./plugins/pan115
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin-arm64 ./plugins/pan115
-	go run -ldflags "$(LDFLAGS)" ./plugins/pan115 --print-manifest > dist/manifest.json
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin ./plugins/datasource/pan115
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin-arm64 ./plugins/datasource/pan115
+	go run -ldflags "$(LDFLAGS)" ./plugins/datasource/pan115 --print-manifest > dist/manifest.json
 	tar -czf dist/yijie-pan115-storage-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin pan115-plugin
 	cp bin/pan115-plugin-arm64 dist/pan115-plugin
 	tar -czf dist/yijie-pan115-storage-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json pan115-plugin
@@ -54,9 +54,9 @@ package-pan115:
 
 package-qbittorrent:
 	@mkdir -p dist bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin ./plugins/qbittorrent
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin-arm64 ./plugins/qbittorrent
-	go run -ldflags "$(LDFLAGS)" ./plugins/qbittorrent --print-manifest > dist/manifest.json
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin ./plugins/downloader/qbittorrent
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin-arm64 ./plugins/downloader/qbittorrent
+	go run -ldflags "$(LDFLAGS)" ./plugins/downloader/qbittorrent --print-manifest > dist/manifest.json
 	tar -czf dist/yijie-qbittorrent-transfer-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin qbittorrent-plugin
 	cp bin/qbittorrent-plugin-arm64 dist/qbittorrent-plugin
 	tar -czf dist/yijie-qbittorrent-transfer-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json qbittorrent-plugin
@@ -64,9 +64,9 @@ package-qbittorrent:
 
 package-transmission:
 	@mkdir -p dist bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin ./plugins/transmission
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin-arm64 ./plugins/transmission
-	go run -ldflags "$(LDFLAGS)" ./plugins/transmission --print-manifest > dist/manifest.json
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin ./plugins/downloader/transmission
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin-arm64 ./plugins/downloader/transmission
+	go run -ldflags "$(LDFLAGS)" ./plugins/downloader/transmission --print-manifest > dist/manifest.json
 	tar -czf dist/yijie-transmission-transfer-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin transmission-plugin
 	cp bin/transmission-plugin-arm64 dist/transmission-plugin
 	tar -czf dist/yijie-transmission-transfer-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json transmission-plugin
@@ -74,9 +74,9 @@ package-transmission:
 
 package-aria2:
 	@mkdir -p dist bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin ./plugins/aria2
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin-arm64 ./plugins/aria2
-	go run -ldflags "$(LDFLAGS)" ./plugins/aria2 --print-manifest > dist/manifest.json
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin ./plugins/downloader/aria2
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin-arm64 ./plugins/downloader/aria2
+	go run -ldflags "$(LDFLAGS)" ./plugins/downloader/aria2 --print-manifest > dist/manifest.json
 	tar -czf dist/yijie-aria2-transfer-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin aria2-plugin
 	cp bin/aria2-plugin-arm64 dist/aria2-plugin
 	tar -czf dist/yijie-aria2-transfer-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json aria2-plugin

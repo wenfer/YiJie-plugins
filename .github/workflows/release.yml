@@ -96,17 +96,17 @@ jobs:
           LDFLAGS="-s -w -X main.pluginVersion=${VERSION}"
 
           # Host-native binary for --print-manifest
-          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-host ./plugins/openlist
-          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-host ./plugins/pan115
-          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-host ./plugins/qbittorrent
-          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-host ./plugins/transmission
-          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-host ./plugins/aria2
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-host ./plugins/datasource/openlist
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-host ./plugins/datasource/pan115
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-host ./plugins/downloader/qbittorrent
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-host ./plugins/downloader/transmission
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-host ./plugins/downloader/aria2
 
-          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-plugin ./plugins/openlist
-          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-plugin ./plugins/pan115
-          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-plugin ./plugins/qbittorrent
-          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-plugin ./plugins/transmission
-          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-plugin ./plugins/aria2
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-plugin ./plugins/datasource/openlist
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-plugin ./plugins/datasource/pan115
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-plugin ./plugins/downloader/qbittorrent
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-plugin ./plugins/downloader/transmission
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-plugin ./plugins/downloader/aria2
 
           for spec in \
             "openlist:openlist-bridge:openlist-plugin" \

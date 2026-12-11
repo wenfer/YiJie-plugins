@@ -127,7 +127,10 @@ func TestGenerateRegistryAndSums(t *testing.T) {
 	}
 
 	aria := reg.Plugins[0]
-	if aria.Homepage != "https://github.com/wenfer/YiJie-plugins/tree/main/plugins/aria2" {
+	if aria.Category != CategoryDownloader {
+		t.Fatalf("unexpected aria category: %s", aria.Category)
+	}
+	if aria.Homepage != "https://github.com/wenfer/YiJie-plugins/tree/main/plugins/downloader/aria2" {
 		t.Fatalf("unexpected aria homepage: %s", aria.Homepage)
 	}
 	if a := aria.Assets["linux/amd64"]; a.SHA256 != ariaSHA || a.Size != ariaSize || a.URL != "https://github.com/wenfer/YiJie-plugins/releases/download/26.50.2/yijie-aria2-transfer-26.50.2-linux-amd64.tar.gz" {
@@ -135,6 +138,12 @@ func TestGenerateRegistryAndSums(t *testing.T) {
 	}
 
 	pan := reg.Plugins[1]
+	if pan.Category != CategoryDatasource {
+		t.Fatalf("unexpected pan category: %s", pan.Category)
+	}
+	if pan.Homepage != "https://github.com/wenfer/YiJie-plugins/tree/main/plugins/datasource/pan115" {
+		t.Fatalf("unexpected pan homepage: %s", pan.Homepage)
+	}
 	if a := pan.Assets["linux/amd64"]; a.SHA256 != amdSHA || a.Size != amdSize {
 		t.Fatalf("unexpected pan amd64 asset: %+v", a)
 	}
@@ -177,6 +186,9 @@ func TestGenerateRelativeURLsAndVersionMismatch(t *testing.T) {
 	rawReg, _ := os.ReadFile(outPath)
 	var reg Registry
 	_ = json.Unmarshal(rawReg, &reg)
+	if reg.Plugins[0].Category != CategoryDatasource {
+		t.Fatalf("expected datasource category, got %s", reg.Plugins[0].Category)
+	}
 	if reg.Plugins[0].Assets["linux/amd64"].URL != "yijie-openlist-bridge-26.50.2-linux-amd64.tar.gz" {
 		t.Fatalf("expected relative URL, got %s", reg.Plugins[0].Assets["linux/amd64"].URL)
 	}

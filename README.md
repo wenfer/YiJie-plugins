@@ -4,13 +4,20 @@
 
 ## 官方插件列表（`YY.WW.N` 同步发版，契约 `yijie.plugin.v2`）
 
+### 数据源（`datasource`）
+
 | 插件 | ID | 能力槽位 | 支持协议 | 说明 | 文档 |
 |---|---|---|---|---|---|
-| 115 网盘 | `pan115-storage` | `storage`、`transfer`、`auth.qrcode` | `magnet`、`ed2k`、`http`、`https`、`ftp`、`thunder` | 扫码登录、目录浏览、增量同步、直链/中转解析与离线下载 | [plugins/pan115](plugins/pan115) |
-| OpenList 桥接 | `openlist-bridge` | `storage` | — | 连接自建 OpenList 实例，提供目录浏览、增量变更枚举与直链/中转播放 | [plugins/openlist](plugins/openlist) |
-| qBittorrent | `qbittorrent-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 对接 WebUI v2，支持磁力/种子/链接提交、保种保护与路径映射 | [plugins/qbittorrent](plugins/qbittorrent) |
-| Transmission | `transmission-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 对接 Transmission RPC（自动 409 会话握手）、过滤未选文件与路径映射 | [plugins/transmission](plugins/transmission) |
-| Aria2 | `aria2-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 对接 JSON-RPC、磁力 `followedBy` GID 追踪与本地产物路径映射 | [plugins/aria2](plugins/aria2) |
+| 115 网盘 | `pan115-storage` | `storage`、`transfer`、`auth.qrcode` | `magnet`、`ed2k`、`http`、`https`、`ftp`、`thunder` | 扫码登录、目录浏览、增量同步、直链/中转解析与离线下载 | [plugins/datasource/pan115](plugins/datasource/pan115) |
+| OpenList 桥接 | `openlist-bridge` | `storage` | — | 连接自建 OpenList 实例，提供目录浏览、增量变更枚举与直链/中转播放 | [plugins/datasource/openlist](plugins/datasource/openlist) |
+
+### 下载器（`downloader`）
+
+| 插件 | ID | 能力槽位 | 支持协议 | 说明 | 文档 |
+|---|---|---|---|---|---|
+| qBittorrent | `qbittorrent-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 对接 WebUI v2，支持磁力/种子/链接提交、保种保护与路径映射 | [plugins/downloader/qbittorrent](plugins/downloader/qbittorrent) |
+| Transmission | `transmission-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 对接 Transmission RPC（自动 409 会话握手）、过滤未选文件与路径映射 | [plugins/downloader/transmission](plugins/downloader/transmission) |
+| Aria2 | `aria2-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 对接 JSON-RPC、磁力 `followedBy` GID 追踪与本地产物路径映射 | [plugins/downloader/aria2](plugins/downloader/aria2) |
 
 ## 安装与使用
 
@@ -57,11 +64,13 @@ make clean
 ├── internal/
 │   └── dlutil/                 # 下载器插件共用工具（路径映射、影片过滤、磁力/种子哈希解析）
 ├── plugins/
-│   ├── aria2/                  # Aria2 下载器插件
-│   ├── openlist/               # OpenList 桥接插件
-│   ├── pan115/                 # 115 网盘插件
-│   ├── qbittorrent/            # qBittorrent 下载器插件
-│   └── transmission/           # Transmission 下载器插件
+│   ├── datasource/
+│   │   ├── openlist/           # OpenList 桥接插件
+│   │   └── pan115/             # 115 网盘插件
+│   └── downloader/
+│       ├── aria2/              # Aria2 下载器插件
+│       ├── qbittorrent/        # qBittorrent 下载器插件
+│       └── transmission/       # Transmission 下载器插件
 ├── sdk/
 │   └── pluginv2/               # yijie.plugin.v2 Go SDK
 ├── Makefile

@@ -24,6 +24,10 @@ import (
 const (
 	schemaVersion       = 1
 	maxManifestReadSize = 1 << 20
+
+	// CategoryDatasource and CategoryDownloader classify plugins in registry.json.
+	CategoryDatasource = "datasource"
+	CategoryDownloader = "downloader"
 )
 
 type Registry struct {
@@ -39,6 +43,7 @@ type RegistryPlugin struct {
 	Version         string                   `json:"version"`
 	ContractVersion string                   `json:"contract_version"`
 	Description     string                   `json:"description,omitempty"`
+	Category        string                   `json:"category,omitempty"`
 	Capabilities    []string                 `json:"capabilities"`
 	TransferSchemes []string                 `json:"transfer_schemes,omitempty"`
 	Homepage        string                   `json:"homepage,omitempty"`
@@ -54,11 +59,11 @@ type RegistryAsset struct {
 var archivePlatformRe = regexp.MustCompile(`-([a-z0-9]+)-([a-z0-9_]+)\.tar\.gz$`)
 
 var pluginHomepageDirs = map[string]string{
-	"pan115-storage":        "plugins/pan115",
-	"openlist-bridge":       "plugins/openlist",
-	"qbittorrent-transfer":  "plugins/qbittorrent",
-	"transmission-transfer": "plugins/transmission",
-	"aria2-transfer":        "plugins/aria2",
+	"pan115-storage":        "plugins/datasource/pan115",
+	"openlist-bridge":       "plugins/datasource/openlist",
+	"qbittorrent-transfer":  "plugins/downloader/qbittorrent",
+	"transmission-transfer": "plugins/downloader/transmission",
+	"aria2-transfer":        "plugins/downloader/aria2",
 }
 
 func main() {
@@ -135,6 +140,7 @@ func generate(dir, release, repo, outPath, sumsPath string, now time.Time) error
 				Version:         manifest.Version,
 				ContractVersion: manifest.ContractVersion,
 				Description:     manifest.Description,
+				Category:        deriveCategory(manifest.Capabilities),
 				Capabilities:    append([]string(nil), manifest.Capabilities...),
 				TransferSchemes: append([]string(nil), manifest.TransferSchemes...),
 				Homepage:        buildHomepage(repo, manifest.ID),
@@ -212,6 +218,18 @@ func parsePlatform(filename string) (string, bool) {
 		return "", false
 	}
 	return m[1] + "/" + m[2], true
+}
+
+func deriveCategory(capabilities []string) string {
+	if pluginv2.HasCapability(capabilities, pluginv2.CapabilityStorage) ||
+		pluginv2.HasCapability(capabilities, pluginv2.CapabilityCatalog) ||
+		pluginv2.HasCapability(capabilities, pluginv2.CapabilityResolver) {
+		return CategoryDatasource
+	}
+	if pluginv2.HasCapability(capabilities, pluginv2.CapabilityTransfer) {
+		return CategoryDownloader
+	}
+	return ""
 }
 
 func buildHomepage(repo, pluginID string) string {

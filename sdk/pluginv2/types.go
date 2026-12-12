@@ -240,6 +240,7 @@ type ResolveStreamRequest struct {
 	RemoteRef     string `json:"remote_ref"`
 	ClientName    string `json:"client_name,omitempty"`
 	RemoteIP      string `json:"remote_ip,omitempty"`
+	UserAgent     string `json:"user_agent,omitempty"`
 	PreferredMode string `json:"preferred_mode,omitempty"`
 }
 

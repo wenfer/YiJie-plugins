@@ -95,7 +95,7 @@ func pan115Manifest() pluginv2.Manifest {
 				Required:    false,
 				Default:     pluginv2.DeliveryModeProxy,
 				Options:     []string{pluginv2.DeliveryModeProxy, pluginv2.DeliveryModeRedirect},
-				Description: "proxy（推荐，由服务端携带请求头拉流）或 redirect",
+				Description: "proxy（服务端中转，兼容性最好）或 redirect（302 客户端直连 115 CDN，需客户端与服务端同网络出口）",
 			},
 			{
 				Key:         "qr_app",
@@ -828,7 +828,18 @@ func (p *pan115Plugin) ResolveStream(_ context.Context, req pluginv2.ResolveStre
 		deliveryMode = pluginv2.DeliveryModeRedirect
 	}
 
-	info, err := backend.DownloadWithUA(pickCode, ua)
+	clientUA := strings.TrimSpace(req.UserAgent)
+	requestUA := ua
+	if deliveryMode == pluginv2.DeliveryModeRedirect {
+		if clientUA != "" {
+			requestUA = clientUA
+		} else {
+			// 115 CDN verifies User-Agent; without client UA fall back to proxy using server UA.
+			deliveryMode = pluginv2.DeliveryModeProxy
+		}
+	}
+
+	info, err := backend.DownloadWithUA(pickCode, requestUA)
 	if err != nil {
 		return nil, p.classify115Err("获取 115 播放直链失败", err)
 	}
@@ -836,12 +847,15 @@ func (p *pan115Plugin) ResolveStream(_ context.Context, req pluginv2.ResolveStre
 		return nil, status.Error(codes.Unavailable, "115 返回的播放直链为空")
 	}
 
-	headers := map[string]string{
-		"User-Agent": ua,
-	}
-	if info.Header != nil {
-		if c := strings.TrimSpace(info.Header.Get("Cookie")); c != "" {
-			headers["Cookie"] = c
+	var headers map[string]string
+	if deliveryMode != pluginv2.DeliveryModeRedirect {
+		headers = map[string]string{
+			"User-Agent": requestUA,
+		}
+		if info.Header != nil {
+			if c := strings.TrimSpace(info.Header.Get("Cookie")); c != "" {
+				headers["Cookie"] = c
+			}
 		}
 	}
 

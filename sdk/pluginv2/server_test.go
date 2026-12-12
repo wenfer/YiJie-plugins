@@ -119,8 +119,12 @@ func (p *fullTestPlugin) WatchChanges(_ context.Context, req WatchChangesRequest
 }
 
 func (p *fullTestPlugin) ResolveStream(_ context.Context, req ResolveStreamRequest) (*ResolveStreamResponse, error) {
+	url := "https://cdn.example.net/" + req.RemoteRef
+	if strings.TrimSpace(req.UserAgent) != "" {
+		url += "?ua=" + strings.ReplaceAll(req.UserAgent, " ", "_")
+	}
 	return &ResolveStreamResponse{
-		URL:           "https://cdn.example.net/" + req.RemoteRef,
+		URL:           url,
 		ExpiresAtUnix: 1700003600,
 	}, nil
 }
@@ -267,9 +271,12 @@ func TestUDSFullFourSlotRoundTrip(t *testing.T) {
 	if err != nil || len(wc.Changes) != 1 || wc.Changes[0].Op != ChangeOpUpsert {
 		t.Fatalf("WatchChanges failed: %+v err=%v", wc, err)
 	}
-	rs, err := cli.ResolveStream(ctx, ResolveStreamRequest{RemoteRef: "ref:/movies/dune.mkv"})
-	if err != nil || rs.DeliveryMode != DeliveryModeRedirect || rs.StreamKind != StreamKindOriginal {
-		t.Fatalf("ResolveStream defaults failed: %+v err=%v", rs, err)
+	rs, err := cli.ResolveStream(ctx, ResolveStreamRequest{
+		RemoteRef: "ref:/movies/dune.mkv",
+		UserAgent: "Infuse/8.1",
+	})
+	if err != nil || rs.DeliveryMode != DeliveryModeRedirect || rs.StreamKind != StreamKindOriginal || !strings.Contains(rs.URL, "ua=Infuse/8.1") {
+		t.Fatalf("ResolveStream defaults/UA failed: %+v err=%v", rs, err)
 	}
 
 	// Slot 3: ResolverPlugin.

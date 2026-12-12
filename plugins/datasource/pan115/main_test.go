@@ -408,9 +408,11 @@ func TestResolveStreamModesAndErrors(t *testing.T) {
 		t.Fatalf("unexpected ResolveStream proxy response: %+v", rs1)
 	}
 
-	// PreferredMode redirect + fallback expiry when URL has no t=.
+	// PreferredMode redirect + client UserAgent -> true 302 direct playback using client UA and nil Headers.
+	var seenUA string
 	mock.mu.Lock()
-	mock.downloadFn = func(pickCode, _ string) (*driver.DownloadInfo, error) {
+	mock.downloadFn = func(pickCode, ua string) (*driver.DownloadInfo, error) {
+		seenUA = ua
 		return &driver.DownloadInfo{
 			FileName: "clip.mp4",
 			FileSize: 4096,
@@ -422,13 +424,26 @@ func TestResolveStreamModesAndErrors(t *testing.T) {
 
 	rs2, err := p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{
 		RemoteRef:     "pc-clip",
+		UserAgent:     "Infuse-Direct/8.1",
 		PreferredMode: pluginv2.DeliveryModeRedirect,
 	})
 	if err != nil {
 		t.Fatalf("ResolveStream redirect failed: %v", err)
 	}
-	if rs2.DeliveryMode != pluginv2.DeliveryModeRedirect || rs2.ExpiresAtUnix != now.Unix()+1800 {
-		t.Fatalf("unexpected ResolveStream redirect response: %+v", rs2)
+	if rs2.DeliveryMode != pluginv2.DeliveryModeRedirect || len(rs2.Headers) != 0 || seenUA != "Infuse-Direct/8.1" || rs2.ExpiresAtUnix != now.Unix()+1800 {
+		t.Fatalf("unexpected ResolveStream redirect response: %+v seenUA=%q", rs2, seenUA)
+	}
+
+	// PreferredMode redirect with empty client UserAgent falls back safely to proxy + configured CustomUA/1.0.
+	rs2Fallback, err := p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{
+		RemoteRef:     "pc-clip",
+		PreferredMode: pluginv2.DeliveryModeRedirect,
+	})
+	if err != nil {
+		t.Fatalf("ResolveStream redirect empty-UA fallback failed: %v", err)
+	}
+	if rs2Fallback.DeliveryMode != pluginv2.DeliveryModeProxy || rs2Fallback.Headers["User-Agent"] != "CustomUA/1.0" || seenUA != "CustomUA/1.0" {
+		t.Fatalf("expected proxy fallback when client UA is empty, got %+v seenUA=%q", rs2Fallback, seenUA)
 	}
 
 	// Risk-control error -> codes.ResourceExhausted + Health reports RateLimitResetUnix.

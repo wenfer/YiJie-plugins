@@ -62,31 +62,23 @@ func pan115Manifest() pluginv2.Manifest {
 				Type:        "secret",
 				Required:    false,
 				AuthMethod:  "qrcode",
-				Description: "扫码登录后自动保存，也可手动填写 UID/CID/SEID/KID",
+				Description: "唯一需要提供的 115 凭据：支持点击「扫码获取」自动登录，或直接粘贴浏览器复制的完整 Cookie",
 			},
 			{
-				Key:         "root_cid",
-				Label:       "根目录 CID",
-				Type:        "string",
+				Key:         "root_path",
+				Label:       "根目录",
+				Type:        "remote_dir",
 				Required:    false,
-				Default:     "0",
-				Description: "浏览与虚拟挂载的起始目录 ID，0 表示网盘根目录",
+				Default:     "/",
+				Description: "通过目录选择器按当前 Cookie 自动拉取；默认 / 表示网盘根目录",
 			},
 			{
-				Key:         "offline_dir_cid",
-				Label:       "离线保存目录 CID",
-				Type:        "string",
+				Key:         "offline_dir",
+				Label:       "离线保存目录",
+				Type:        "remote_dir",
 				Required:    false,
-				Default:     "0",
-				Description: "离线任务默认保存目录 ID，留空或 0 表示使用账号默认目录",
-			},
-			{
-				Key:         "user_agent",
-				Label:       "请求 User-Agent",
-				Type:        "string",
-				Required:    false,
-				Default:     defaultUA,
-				Description: "获取直链和拉流时使用的 User-Agent",
+				Default:     "/",
+				Description: "通过目录选择器按当前 Cookie 自动拉取；默认 / 表示使用账号默认离线目录",
 			},
 			{
 				Key:         "mode",
@@ -96,15 +88,6 @@ func pan115Manifest() pluginv2.Manifest {
 				Default:     pluginv2.DeliveryModeProxy,
 				Options:     []string{pluginv2.DeliveryModeProxy, pluginv2.DeliveryModeRedirect},
 				Description: "proxy（服务端中转，兼容性最好）或 redirect（302 客户端直连 115 CDN，需客户端与服务端同网络出口）",
-			},
-			{
-				Key:         "qr_app",
-				Label:       "扫码登录端类型",
-				Type:        "select",
-				Required:    false,
-				Default:     string(driver.LoginAppWeb),
-				Options:     []string{"web", "tv", "android", "ios", "qandroid", "alipaymini", "wechatmini"},
-				Description: "web、tv、android、ios、qandroid、alipaymini、wechatmini",
 			},
 		},
 		Permissions: pluginv2.Permissions{
@@ -156,7 +139,8 @@ func newDriverBackend(cookie, ua string) (pan115Backend, error) {
 	}
 	cli.SetUserAgent(ua)
 
-	if strings.TrimSpace(cookie) != "" {
+	cookie = normalizePan115Cookie(cookie)
+	if cookie != "" {
 		cr := &driver.Credential{}
 		if err := cr.FromCookie(cookie); err != nil {
 			return nil, fmt.Errorf("解析 115 Cookie 失败（需包含 UID/CID/SEID）: %w", err)
@@ -261,8 +245,8 @@ type healthCacheState struct {
 type pan115Plugin struct {
 	mu                 sync.RWMutex
 	cookie             string
-	rootCID            string
-	offlineDirCID      string
+	rootConfig         string
+	offlineDirConfig   string
 	userAgent          string
 	mode               string
 	qrApp              driver.LoginApp
@@ -282,19 +266,19 @@ type pan115Plugin struct {
 
 func newPan115Plugin() *pan115Plugin {
 	return &pan115Plugin{
-		rootCID:        "0",
-		offlineDirCID:  "0",
-		userAgent:      defaultUA,
-		mode:           pluginv2.DeliveryModeProxy,
-		qrApp:          driver.LoginAppWeb,
-		backendFactory: newDriverBackend,
-		nowFunc:        time.Now,
-		cidCache:       make(map[string]cidCacheEntry),
-		dirCIDs:        make(map[string]string),
-		listedDirs:     make(map[string][]pluginv2.StorageEntry),
-		watchCursors:   make(map[string]watchCursorState),
-		qrSessions:     make(map[string]qrSessionEntry),
-		transfers:      make(map[string]*transferRecord),
+		rootConfig:       "/",
+		offlineDirConfig: "",
+		userAgent:        defaultUA,
+		mode:             pluginv2.DeliveryModeProxy,
+		qrApp:            driver.LoginAppWeb,
+		backendFactory:   newDriverBackend,
+		nowFunc:          time.Now,
+		cidCache:         make(map[string]cidCacheEntry),
+		dirCIDs:          make(map[string]string),
+		listedDirs:       make(map[string][]pluginv2.StorageEntry),
+		watchCursors:     make(map[string]watchCursorState),
+		qrSessions:       make(map[string]qrSessionEntry),
+		transfers:        make(map[string]*transferRecord),
 	}
 }
 
@@ -306,17 +290,19 @@ func (p *pan115Plugin) now() time.Time {
 }
 
 func (p *pan115Plugin) Configure(_ context.Context, cfg map[string]string) error {
-	cookie := strings.TrimSpace(cfg["cookie"])
+	cookie := normalizePan115Cookie(cfg["cookie"])
 
-	rootCID := strings.TrimSpace(cfg["root_cid"])
-	if rootCID == "" {
-		rootCID = "0"
+	rawRoot, hasRootPath := cfg["root_path"]
+	if !hasRootPath {
+		rawRoot = cfg["root_cid"]
 	}
+	rootConfig := normalizeDirConfig(rawRoot, "/")
 
-	offlineDirCID := strings.TrimSpace(cfg["offline_dir_cid"])
-	if offlineDirCID == "" {
-		offlineDirCID = "0"
+	rawOffline, hasOfflineDir := cfg["offline_dir"]
+	if !hasOfflineDir {
+		rawOffline = cfg["offline_dir_cid"]
 	}
+	offlineDirConfig := normalizeDirConfig(rawOffline, "")
 
 	ua := strings.TrimSpace(cfg["user_agent"])
 	if ua == "" {
@@ -342,8 +328,8 @@ func (p *pan115Plugin) Configure(_ context.Context, cfg map[string]string) error
 	p.mu.Lock()
 	cookieChanged := cookie != p.cookie
 	p.cookie = cookie
-	p.rootCID = rootCID
-	p.offlineDirCID = offlineDirCID
+	p.rootConfig = rootConfig
+	p.offlineDirConfig = offlineDirConfig
 	p.userAgent = ua
 	p.mode = mode
 	p.qrApp = qrApp
@@ -566,12 +552,19 @@ func (p *pan115Plugin) QRAuthPoll(_ context.Context, req pluginv2.QRAuthPollRequ
 		}
 
 		p.mu.Lock()
+		cookieChanged := cookieStr != p.cookie
 		p.cookie = cookieStr
 		p.backend = authedBackend
 		p.rateLimitResetUnix = 0
 		p.healthCache = healthCacheState{
 			message:   "ready",
 			expiresAt: now.Add(healthCheckTTL),
+		}
+		if cookieChanged {
+			p.cidCache = make(map[string]cidCacheEntry)
+			p.dirCIDs = make(map[string]string)
+			p.listedDirs = make(map[string][]pluginv2.StorageEntry)
+			p.watchCursors = make(map[string]watchCursorState)
 		}
 		delete(p.qrSessions, sid)
 		p.mu.Unlock()
@@ -621,15 +614,21 @@ func (p *pan115Plugin) QRAuthPoll(_ context.Context, req pluginv2.QRAuthPollRequ
 // -----------------------------------------------------------------------------
 
 func (p *pan115Plugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
-	backend, rootCID, _, _, err := p.authedSnapshot()
+	backend, rootConfig, _, _, err := p.authedSnapshot()
+	if err != nil {
+		return nil, err
+	}
+
+	rootCID, err := p.resolveRootCID(ctx, backend, rootConfig)
 	if err != nil {
 		return nil, err
 	}
 
 	dirPath := normalizeRemotePath(req.Path)
+	relPath := relativeToRootPath(rootConfig, dirPath)
 	cid := strings.TrimSpace(req.RemoteRef)
 	if cid == "" || (strings.TrimSpace(req.Path) != "" && dirPath != "/") {
-		cid, err = p.resolveDirCID(ctx, backend, rootCID, dirPath)
+		cid, err = p.resolveDirCID(ctx, backend, rootCID, relPath)
 		if err != nil {
 			return nil, err
 		}
@@ -644,13 +643,14 @@ func (p *pan115Plugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest)
 	now := p.now()
 	p.mu.Lock()
 	p.dirCIDs[dirPath] = cid
-	p.cidCache[dirPath] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
+	p.cidCache[cidCacheKey(rootCID, relPath)] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
 	for _, f := range files {
 		entry := fileToStorageEntry(dirPath, f)
 		entries = append(entries, entry)
 		if entry.IsDir && entry.RemoteRef != "" {
 			childPath := path.Join(dirPath, entry.Name)
-			p.cidCache[childPath] = cidCacheEntry{cid: entry.RemoteRef, expiresAt: now.Add(cidCacheTTL)}
+			childRelPath := path.Join(relPath, entry.Name)
+			p.cidCache[cidCacheKey(rootCID, childRelPath)] = cidCacheEntry{cid: entry.RemoteRef, expiresAt: now.Add(cidCacheTTL)}
 			p.dirCIDs[childPath] = entry.RemoteRef
 		}
 	}
@@ -712,7 +712,7 @@ func (p *pan115Plugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest)
 }
 
 func (p *pan115Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChangesRequest) (*pluginv2.WatchChangesResponse, error) {
-	backend, rootCID, _, _, err := p.authedSnapshot()
+	backend, rootConfig, _, _, err := p.authedSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -742,9 +742,12 @@ func (p *pan115Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 	knownRootCID := p.dirCIDs[rootPath]
 	p.mu.Unlock()
 
+	rootCID, err := p.resolveRootCID(ctx, backend, rootConfig)
+	if err != nil {
+		return nil, err
+	}
 	if knownRootCID == "" {
-		var err error
-		knownRootCID, err = p.resolveDirCID(ctx, backend, rootCID, rootPath)
+		knownRootCID, err = p.resolveDirCID(ctx, backend, rootCID, relativeToRootPath(rootConfig, rootPath))
 		if err != nil {
 			return nil, err
 		}
@@ -793,7 +796,7 @@ func (p *pan115Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 	})
 
 	p.mu.Lock()
-	p.replaceListedSubtreeLocked(rootPath, currentDirs, currentCIDs, now)
+	p.replaceListedSubtreeLocked(rootPath, rootConfig, rootCID, currentDirs, currentCIDs, now)
 	batch, nextCursor, hasMore := p.consumeWatchPendingLocked(rootPath, changes, int(req.Limit))
 	p.mu.Unlock()
 
@@ -881,7 +884,7 @@ func (p *pan115Plugin) ResolveStream(_ context.Context, req pluginv2.ResolveStre
 // -----------------------------------------------------------------------------
 
 func (p *pan115Plugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitTransferRequest) (*pluginv2.SubmitTransferResponse, error) {
-	backend, rootCID, _, _, err := p.authedSnapshot()
+	backend, rootConfig, _, _, err := p.authedSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -892,25 +895,29 @@ func (p *pan115Plugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitTr
 	}
 
 	p.mu.RLock()
-	offlineDirCID := p.offlineDirCID
+	offlineDirConfig := p.offlineDirConfig
 	p.mu.RUnlock()
 
+	rawTarget := strings.TrimSpace(req.TargetDir)
+	if rawTarget == "" {
+		rawTarget = offlineDirConfig
+	}
+
 	saveDirCID := ""
-	if targetDir := strings.TrimSpace(req.TargetDir); targetDir != "" {
-		if isDigits(targetDir) {
-			saveDirCID = targetDir
+	if rawTarget != "" && rawTarget != "0" && rawTarget != "/" {
+		if isDigits(rawTarget) {
+			saveDirCID = rawTarget
 		} else {
-			normDir := normalizeRemotePath(targetDir)
-			if normDir != "/" {
-				resolved, rErr := p.resolveDirCID(ctx, backend, rootCID, normDir)
-				if rErr != nil {
-					return nil, rErr
-				}
-				saveDirCID = resolved
+			rootCID, rErr := p.resolveRootCID(ctx, backend, rootConfig)
+			if rErr != nil {
+				return nil, rErr
 			}
+			resolved, rErr := p.resolveTargetPathCID(ctx, backend, rootConfig, rootCID, rawTarget)
+			if rErr != nil {
+				return nil, rErr
+			}
+			saveDirCID = resolved
 		}
-	} else if offlineDirCID != "" && offlineDirCID != "0" {
-		saveDirCID = offlineDirCID
 	}
 
 	hashes, err := backend.AddOfflineTaskURIs([]string{link}, saveDirCID)
@@ -1080,7 +1087,7 @@ func (p *pan115Plugin) authedSnapshot() (pan115Backend, string, string, string, 
 	p.mu.RLock()
 	backend := p.backend
 	cookie := p.cookie
-	rootCID := p.rootCID
+	rootConfig := p.rootConfig
 	ua := p.userAgent
 	mode := p.mode
 	p.mu.RUnlock()
@@ -1088,8 +1095,8 @@ func (p *pan115Plugin) authedSnapshot() (pan115Backend, string, string, string, 
 	if cookie == "" || backend == nil {
 		return nil, "", "", "", status.Error(codes.Unauthenticated, "尚未登录 115 网盘，请先扫码登录或配置 Cookie")
 	}
-	if rootCID == "" {
-		rootCID = "0"
+	if rootConfig == "" {
+		rootConfig = "/"
 	}
 	if ua == "" {
 		ua = defaultUA
@@ -1097,7 +1104,79 @@ func (p *pan115Plugin) authedSnapshot() (pan115Backend, string, string, string, 
 	if mode != pluginv2.DeliveryModeRedirect {
 		mode = pluginv2.DeliveryModeProxy
 	}
-	return backend, rootCID, ua, mode, nil
+	return backend, rootConfig, ua, mode, nil
+}
+
+func cidCacheKey(rootCID, normPath string) string {
+	return rootCID + ":" + normPath
+}
+
+func normalizeDirConfig(raw, defaultVal string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultVal
+	}
+	if isDigits(trimmed) {
+		return trimmed
+	}
+	return normalizeRemotePath(trimmed)
+}
+
+func relativeToRootPath(rootConfig, dirPath string) string {
+	normDir := normalizeRemotePath(dirPath)
+	if !strings.HasPrefix(rootConfig, "/") || rootConfig == "/" {
+		return normDir
+	}
+	normRoot := normalizeRemotePath(rootConfig)
+	if normDir == normRoot {
+		return "/"
+	}
+	if strings.HasPrefix(normDir, normRoot+"/") {
+		return normalizeRemotePath(strings.TrimPrefix(normDir, normRoot))
+	}
+	return normDir
+}
+
+func (p *pan115Plugin) resolveRootCID(ctx context.Context, backend pan115Backend, rootConfig string) (string, error) {
+	if rootConfig == "" || rootConfig == "/" || rootConfig == "0" {
+		return "0", nil
+	}
+	if isDigits(rootConfig) {
+		return rootConfig, nil
+	}
+	return p.resolveDirCID(ctx, backend, "0", rootConfig)
+}
+
+func (p *pan115Plugin) resolveTargetPathCID(ctx context.Context, backend pan115Backend, rootConfig, rootCID, rawTarget string) (string, error) {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" || trimmed == "0" || trimmed == "/" {
+		return "", nil
+	}
+	if isDigits(trimmed) {
+		return trimmed, nil
+	}
+	normTarget := normalizeRemotePath(trimmed)
+	if normTarget == "/" {
+		return "", nil
+	}
+	if rootCID == "" || rootCID == "0" {
+		return p.resolveDirCID(ctx, backend, "0", normTarget)
+	}
+	if strings.HasPrefix(rootConfig, "/") && rootConfig != "/" {
+		normRoot := normalizeRemotePath(rootConfig)
+		if normTarget == normRoot {
+			return rootCID, nil
+		}
+		if strings.HasPrefix(normTarget, normRoot+"/") {
+			rel := normalizeRemotePath(strings.TrimPrefix(normTarget, normRoot))
+			return p.resolveDirCID(ctx, backend, rootCID, rel)
+		}
+	}
+	cid, err := p.resolveDirCID(ctx, backend, rootCID, normTarget)
+	if err == nil || status.Code(err) != codes.NotFound {
+		return cid, err
+	}
+	return p.resolveDirCID(ctx, backend, "0", normTarget)
 }
 
 func (p *pan115Plugin) resolveDirCID(ctx context.Context, backend pan115Backend, rootCID, dirPath string) (string, error) {
@@ -1111,7 +1190,7 @@ func (p *pan115Plugin) resolveDirCID(ctx context.Context, backend pan115Backend,
 
 	now := p.now()
 	p.mu.RLock()
-	if cached, ok := p.cidCache[normPath]; ok && now.Before(cached.expiresAt) && cached.cid != "" {
+	if cached, ok := p.cidCache[cidCacheKey(rootCID, normPath)]; ok && now.Before(cached.expiresAt) && cached.cid != "" {
 		p.mu.RUnlock()
 		return cached.cid, nil
 	}
@@ -1122,7 +1201,7 @@ func (p *pan115Plugin) resolveDirCID(ctx context.Context, backend pan115Backend,
 		cid, err := backend.DirName2CID(normPath)
 		if err == nil && cid != "" && cid != "0" {
 			p.mu.Lock()
-			p.cidCache[normPath] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
+			p.cidCache[cidCacheKey(rootCID, normPath)] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
 			p.mu.Unlock()
 			return cid, nil
 		}
@@ -1144,7 +1223,7 @@ func (p *pan115Plugin) resolveDirCID(ctx context.Context, backend pan115Backend,
 		}
 		nextPath := path.Join(curPath, seg)
 		p.mu.RLock()
-		cached, ok := p.cidCache[nextPath]
+		cached, ok := p.cidCache[cidCacheKey(rootCID, nextPath)]
 		p.mu.RUnlock()
 		if ok && now.Before(cached.expiresAt) && cached.cid != "" {
 			curCID = cached.cid
@@ -1166,7 +1245,7 @@ func (p *pan115Plugin) resolveDirCID(ctx context.Context, backend pan115Backend,
 			if childCID == "" {
 				continue
 			}
-			p.cidCache[path.Join(curPath, f.Name)] = cidCacheEntry{
+			p.cidCache[cidCacheKey(rootCID, path.Join(curPath, f.Name))] = cidCacheEntry{
 				cid:       childCID,
 				expiresAt: now.Add(cidCacheTTL),
 			}
@@ -1283,6 +1362,8 @@ func (p *pan115Plugin) collectBaselineLocked(rootPath string) map[string]pluginv
 
 func (p *pan115Plugin) replaceListedSubtreeLocked(
 	rootPath string,
+	rootConfig string,
+	rootCID string,
 	currentDirs map[string][]pluginv2.StorageEntry,
 	currentCIDs map[string]string,
 	now time.Time,
@@ -1302,7 +1383,7 @@ func (p *pan115Plugin) replaceListedSubtreeLocked(
 	}
 	for dirPath, cid := range currentCIDs {
 		p.dirCIDs[dirPath] = cid
-		p.cidCache[dirPath] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
+		p.cidCache[cidCacheKey(rootCID, relativeToRootPath(rootConfig, dirPath))] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
 	}
 }
 
@@ -1697,6 +1778,53 @@ func normalizeQRLoginApp(raw string) driver.LoginApp {
 	default:
 		return driver.LoginAppWeb
 	}
+}
+
+func normalizePan115Cookie(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.NewReplacer("\r", "", "\n", " ").Replace(s)
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if len(s) >= 7 && strings.EqualFold(s[:7], "cookie:") {
+		s = strings.TrimSpace(s[7:])
+	}
+
+	var uid, cid, seid, kid string
+	for _, item := range strings.Split(s, ";") {
+		part := strings.TrimSpace(item)
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		key := strings.ToUpper(strings.TrimSpace(k))
+		val := strings.TrimSpace(v)
+		switch key {
+		case "UID":
+			uid = val
+		case "CID":
+			cid = val
+		case "SEID":
+			seid = val
+		case "KID":
+			kid = val
+		}
+	}
+	if uid != "" && cid != "" && seid != "" {
+		parts := []string{"UID=" + uid, "CID=" + cid, "SEID=" + seid}
+		if kid != "" {
+			parts = append(parts, "KID="+kid)
+		}
+		return strings.Join(parts, "; ")
+	}
+	return s
 }
 
 func formatCredentialCookie(cr *driver.Credential) string {

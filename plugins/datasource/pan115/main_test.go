@@ -236,6 +236,36 @@ func TestManifestValidation(t *testing.T) {
 	if err := pluginv2.ValidateManifest(parsed); err != nil {
 		t.Fatalf("printed manifest invalid: %v", err)
 	}
+
+	if len(m.ConfigSchema) != 4 {
+		t.Fatalf("expected 4 simplified ConfigSchema fields, got %d: %+v", len(m.ConfigSchema), m.ConfigSchema)
+	}
+	wantOrder := []string{"cookie", "root_path", "offline_dir", "mode"}
+	fieldMap := make(map[string]pluginv2.ConfigField, len(m.ConfigSchema))
+	for i, f := range m.ConfigSchema {
+		if f.Key != wantOrder[i] {
+			t.Fatalf("ConfigSchema[%d].Key = %q, want %q", i, f.Key, wantOrder[i])
+		}
+		if f.Type == "string" {
+			t.Fatalf("unexpected free-text string ConfigField %q", f.Key)
+		}
+		fieldMap[f.Key] = f
+	}
+	if fieldMap["cookie"].Type != "secret" || fieldMap["cookie"].AuthMethod != "qrcode" {
+		t.Fatalf("unexpected cookie field: %+v", fieldMap["cookie"])
+	}
+	for _, key := range []string{"root_path", "offline_dir"} {
+		f := fieldMap[key]
+		if f.Type != "remote_dir" {
+			t.Fatalf("expected %q field type remote_dir, got %q", key, f.Type)
+		}
+		if f.Default != "/" {
+			t.Fatalf("expected %q default '/', got %q", key, f.Default)
+		}
+	}
+	if fieldMap["mode"].Type != "select" || len(fieldMap["mode"].Options) != 2 {
+		t.Fatalf("unexpected mode field: %+v", fieldMap["mode"])
+	}
 }
 
 func TestHealthLifecycle(t *testing.T) {
@@ -605,12 +635,25 @@ func TestQRAuthLifecycle(t *testing.T) {
 		t.Fatalf("expected scanned state, got %+v err=%v", pScan, err)
 	}
 
+	// Verify stale directory/CID caches from prior session are cleared on QR confirmation.
+	p.mu.Lock()
+	p.cidCache["0:/Stale"] = cidCacheEntry{cid: "stale-cid", expiresAt: time.Now().Add(time.Hour)}
+	p.dirCIDs["/Stale"] = "stale-cid"
+	p.mu.Unlock()
+
 	pDone, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: startResp.SessionID})
 	if err != nil || pDone.State != pluginv2.QRAuthStateConfirmed || pDone.ConfigUpdates["cookie"] == "" {
 		t.Fatalf("expected confirmed state with cookie, got %+v err=%v", pDone, err)
 	}
 	if mock.qrAppSeen != driver.LoginAppTV {
 		t.Fatalf("expected LoginAppTV passed to QRCodeLoginWithApp, got %q", mock.qrAppSeen)
+	}
+	p.mu.RLock()
+	_, hasStaleCache := p.cidCache["0:/Stale"]
+	_, hasStaleDir := p.dirCIDs["/Stale"]
+	p.mu.RUnlock()
+	if hasStaleCache || hasStaleDir {
+		t.Fatalf("expected stale cidCache and dirCIDs cleared after QR confirmation")
 	}
 
 	// Immediately usable after QR confirmation without requiring separate Configure call.
@@ -751,5 +794,225 @@ func TestUDSGRPCRoundTrip(t *testing.T) {
 	}
 	if _, err := cli.ResolveCandidates(ctx, pluginv2.ResolveCandidatesRequest{Title: "Dune"}); status.Code(err) != codes.Unimplemented {
 		t.Fatalf("expected Unimplemented for ResolveCandidates, got %v", err)
+	}
+}
+
+func TestPathConfigAndDirectoryPickerResolution(t *testing.T) {
+	mock := newMock115Backend()
+	mock.dirCIDs["/Movies"] = "100"
+	mock.dirCIDs["/Sub"] = "999"
+	mock.dirs["0"] = []driver.File{
+		{FileID: "100", Name: "Movies", IsDirectory: true, UpdateTime: time.Unix(1700000010, 0)},
+		{FileID: "999", Name: "Sub", IsDirectory: true, UpdateTime: time.Unix(1700000015, 0)},
+	}
+	mock.dirs["100"] = []driver.File{
+		{FileID: "200", Name: "Sub", IsDirectory: true, UpdateTime: time.Unix(1700000020, 0)},
+		{FileID: "f1", PickCode: "pc-m1", Name: "Movie1.mkv", Size: 100, UpdateTime: time.Unix(1700000030, 0)},
+	}
+	mock.dirs["200"] = []driver.File{
+		{FileID: "f2", PickCode: "pc-s1", Name: "Sub1.mkv", Size: 200, UpdateTime: time.Unix(1700000040, 0)},
+	}
+	mock.dirs["999"] = []driver.File{
+		{FileID: "f3", PickCode: "pc-root-sub", Name: "RootSub.mkv", Size: 300, UpdateTime: time.Unix(1700000050, 0)},
+	}
+
+	p, _ := newTestPlugin(mock)
+	ctx := context.Background()
+
+	// 1. Configure with path-based root_path ("/Movies").
+	if err := p.Configure(ctx, map[string]string{
+		"cookie":    "UID=1; CID=2; SEID=3",
+		"root_path": "/Movies",
+	}); err != nil {
+		t.Fatalf("Configure root_path failed: %v", err)
+	}
+
+	ldRoot, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/"})
+	if err != nil || len(ldRoot.Entries) != 2 || ldRoot.Entries[0].Name != "Sub" || ldRoot.Entries[1].Name != "Movie1.mkv" {
+		t.Fatalf("ListDir('/') under root_path=/Movies unexpected: %+v err=%v", ldRoot, err)
+	}
+
+	ldSub, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/Sub"})
+	if err != nil || len(ldSub.Entries) != 1 || ldSub.Entries[0].Name != "Sub1.mkv" {
+		t.Fatalf("ListDir('/Sub') under root_path=/Movies unexpected: %+v err=%v", ldSub, err)
+	}
+
+	// WatchChanges should work under path-based root_path.
+	mock.mu.Lock()
+	mock.dirs["200"] = append(mock.dirs["200"], driver.File{
+		FileID: "f4", PickCode: "pc-s2", Name: "Sub2.mkv", Size: 250, UpdateTime: time.Unix(1700000060, 0),
+	})
+	mock.mu.Unlock()
+	wc, err := p.WatchChanges(ctx, pluginv2.WatchChangesRequest{RootPath: "/", Cursor: ldRoot.ChangeCursor})
+	if err != nil || wc.ResetRequired || len(wc.Changes) != 1 || wc.Changes[0].RemoteRef != "pc-s2" {
+		t.Fatalf("WatchChanges under root_path=/Movies failed: %+v err=%v", wc, err)
+	}
+
+	// Passing full path "/Movies" or "/Movies/Sub" should not double-prefix.
+	ldMovies, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/Movies"})
+	if err != nil || len(ldMovies.Entries) != 2 || ldMovies.Entries[1].Name != "Movie1.mkv" {
+		t.Fatalf("ListDir('/Movies') unexpected: %+v err=%v", ldMovies, err)
+	}
+	ldMoviesSub, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/Movies/Sub"})
+	if err != nil || len(ldMoviesSub.Entries) != 2 || ldMoviesSub.Entries[0].Name != "Sub1.mkv" {
+		t.Fatalf("ListDir('/Movies/Sub') unexpected: %+v err=%v", ldMoviesSub, err)
+	}
+
+	// 2. cidCache isolation: resolving "/Sub" under rootCID "100" must not pollute "/Sub" under "0".
+	if err := p.Configure(ctx, map[string]string{
+		"cookie":    "UID=1; CID=2; SEID=3",
+		"root_path": "/",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ldRootSub, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/Sub"})
+	if err != nil || len(ldRootSub.Entries) != 1 || ldRootSub.Entries[0].Name != "RootSub.mkv" {
+		t.Fatalf("expected /Sub under root_path=/ to list RootSub.mkv, got %+v err=%v", ldRootSub, err)
+	}
+
+	// 3. Legacy root_cid fallback when root_path is absent, and root_path precedence when present.
+	if err := p.Configure(ctx, map[string]string{
+		"cookie":   "UID=1; CID=2; SEID=3",
+		"root_cid": "100",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ldLegacy, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/"})
+	if err != nil || len(ldLegacy.Entries) != 2 || ldLegacy.Entries[1].Name != "Movie1.mkv" {
+		t.Fatalf("legacy root_cid fallback failed: %+v err=%v", ldLegacy, err)
+	}
+
+	// Explicit empty root_path overrides stale root_cid and resets to "/".
+	if err := p.Configure(ctx, map[string]string{
+		"cookie":    "UID=1; CID=2; SEID=3",
+		"root_path": "",
+		"root_cid":  "100",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ldReset, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/"})
+	if err != nil || len(ldReset.Entries) != 2 || ldReset.Entries[0].Name != "Movies" {
+		t.Fatalf("expected explicit empty root_path to reset to '/', got %+v err=%v", ldReset, err)
+	}
+}
+
+func TestOfflineDirPathAndFallback(t *testing.T) {
+	mock := newMock115Backend()
+	mock.dirCIDs["/Downloads"] = "cid-dl"
+	mock.dirCIDs["/Movies"] = "100"
+	mock.dirs["0"] = []driver.File{
+		{FileID: "100", Name: "Movies", IsDirectory: true},
+		{FileID: "cid-dl", Name: "Downloads", IsDirectory: true},
+	}
+	mock.dirs["100"] = []driver.File{
+		{FileID: "200", Name: "Sub", IsDirectory: true},
+	}
+
+	p, _ := newTestPlugin(mock)
+	ctx := context.Background()
+
+	// 1. offline_dir="/Downloads" resolves to "cid-dl".
+	if err := p.Configure(ctx, map[string]string{
+		"cookie":      "UID=1; CID=2; SEID=3",
+		"offline_dir": "/Downloads",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.SubmitTransfer(ctx, pluginv2.SubmitTransferRequest{
+		WorkID:        "w-dl",
+		ResourceToken: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. offline_dir="/" submits empty saveDirID (account default).
+	if err := p.Configure(ctx, map[string]string{
+		"cookie":      "UID=1; CID=2; SEID=3",
+		"offline_dir": "/",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.SubmitTransfer(ctx, pluginv2.SubmitTransferRequest{
+		WorkID:        "w-root",
+		ResourceToken: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. With root_path="/Movies": "/Sub" resolves under rootCID ("200"),
+	// "/Movies/Sub" resolves without double-prefix ("200"),
+	// "/Downloads" falls back to "0" ("cid-dl").
+	for _, tc := range []struct {
+		offlineDir string
+		wantCID    string
+	}{
+		{offlineDir: "/Sub", wantCID: "200"},
+		{offlineDir: "/Movies/Sub", wantCID: "200"},
+		{offlineDir: "/Downloads", wantCID: "cid-dl"},
+	} {
+		if err := p.Configure(ctx, map[string]string{
+			"cookie":      "UID=1; CID=2; SEID=3",
+			"root_path":   "/Movies",
+			"offline_dir": tc.offlineDir,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.SubmitTransfer(ctx, pluginv2.SubmitTransferRequest{
+			WorkID:        "w-" + tc.offlineDir,
+			ResourceToken: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+		}); err != nil {
+			t.Fatalf("SubmitTransfer for offline_dir=%q failed: %v", tc.offlineDir, err)
+		}
+	}
+
+	// 4. offline_dir overrides legacy offline_dir_cid.
+	if err := p.Configure(ctx, map[string]string{
+		"cookie":          "UID=1; CID=2; SEID=3",
+		"offline_dir":     "/Downloads",
+		"offline_dir_cid": "999",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.SubmitTransfer(ctx, pluginv2.SubmitTransferRequest{
+		WorkID:        "w-override",
+		ResourceToken: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wantDirs := []string{"cid-dl", "", "200", "200", "cid-dl", "cid-dl"}
+	if len(mock.submittedDirs) != len(wantDirs) {
+		t.Fatalf("unexpected submittedDirs len: got %v want %v", mock.submittedDirs, wantDirs)
+	}
+	for i, want := range wantDirs {
+		if mock.submittedDirs[i] != want {
+			t.Fatalf("submittedDirs[%d] = %q, want %q (all=%v)", i, mock.submittedDirs[i], want, mock.submittedDirs)
+		}
+	}
+}
+
+func TestNormalizePan115Cookie(t *testing.T) {
+	fullBrowser := "\"Cookie: acw_tc=abc==; uid=10001_A1; cid=cid123;\n seid=seid456; kid=kid789; extra=val=1; \""
+	got := normalizePan115Cookie(fullBrowser)
+	want := "UID=10001_A1; CID=cid123; SEID=seid456; KID=kid789"
+	if got != want {
+		t.Fatalf("normalizePan115Cookie = %q, want %q", got, want)
+	}
+	var cr driver.Credential
+	if err := cr.FromCookie(got); err != nil {
+		t.Fatalf("Credential.FromCookie failed for normalized full cookie: %v", err)
+	}
+
+	noKID := normalizePan115Cookie("UID=10001_A1; CID=cid123; SEID=seid456;")
+	if noKID != "UID=10001_A1; CID=cid123; SEID=seid456" {
+		t.Fatalf("unexpected no-KID normalized cookie: %q", noKID)
+	}
+	if err := cr.FromCookie(noKID); err != nil {
+		t.Fatalf("Credential.FromCookie failed without KID: %v", err)
+	}
+
+	incomplete := normalizePan115Cookie("UID=10001_A1; CID=cid123")
+	if err := cr.FromCookie(incomplete); err == nil {
+		t.Fatalf("expected Credential.FromCookie to fail for incomplete cookie")
 	}
 }

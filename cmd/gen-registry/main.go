@@ -60,6 +60,7 @@ var archivePlatformRe = regexp.MustCompile(`-([a-z0-9]+)-([a-z0-9_]+)\.tar\.gz$`
 
 var pluginHomepageDirs = map[string]string{
 	"pan115-storage":        "plugins/datasource/pan115",
+	"quark-storage":         "plugins/datasource/quark",
 	"openlist-bridge":       "plugins/datasource/openlist",
 	"qbittorrent-transfer":  "plugins/downloader/qbittorrent",
 	"transmission-transfer": "plugins/downloader/transmission",

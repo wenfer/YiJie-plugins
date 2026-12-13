@@ -98,12 +98,14 @@ jobs:
           # Host-native binary for --print-manifest
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-host ./plugins/datasource/openlist
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-host ./plugins/datasource/pan115
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/quark-host ./plugins/datasource/quark
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-host ./plugins/downloader/qbittorrent
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-host ./plugins/downloader/transmission
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-host ./plugins/downloader/aria2
 
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-plugin ./plugins/datasource/openlist
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-plugin ./plugins/datasource/pan115
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/quark-plugin ./plugins/datasource/quark
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-plugin ./plugins/downloader/qbittorrent
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-plugin ./plugins/downloader/transmission
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-plugin ./plugins/downloader/aria2
@@ -111,6 +113,7 @@ jobs:
           for spec in \
             "openlist:openlist-bridge:openlist-plugin" \
             "pan115:pan115-storage:pan115-plugin" \
+            "quark:quark-storage:quark-plugin" \
             "qbittorrent:qbittorrent-transfer:qbittorrent-plugin" \
             "transmission:transmission-transfer:transmission-plugin" \
             "aria2:aria2-transfer:aria2-plugin"; do

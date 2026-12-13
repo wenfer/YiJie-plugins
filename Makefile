@@ -1,4 +1,4 @@
-.PHONY: all build cross-build test vet package-openlist package-pan115 package-qbittorrent package-transmission package-aria2 package-all clean
+.PHONY: all build cross-build test vet package-openlist package-pan115 package-quark package-qbittorrent package-transmission package-aria2 package-all clean
 
 VERSION ?= $(shell TZ=Asia/Shanghai date +%g.%V).1
 LDFLAGS := -s -w -X main.pluginVersion=$(VERSION)
@@ -9,6 +9,7 @@ build:
 	@mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin ./plugins/datasource/openlist
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin ./plugins/datasource/pan115
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/quark-plugin ./plugins/datasource/quark
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin ./plugins/downloader/qbittorrent
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin ./plugins/downloader/transmission
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin ./plugins/downloader/aria2
@@ -19,6 +20,8 @@ cross-build:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/openlist-plugin-linux-arm64 ./plugins/datasource/openlist
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin-linux-amd64 ./plugins/datasource/pan115
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pan115-plugin-linux-arm64 ./plugins/datasource/pan115
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/quark-plugin-linux-amd64 ./plugins/datasource/quark
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/quark-plugin-linux-arm64 ./plugins/datasource/quark
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin-linux-amd64 ./plugins/downloader/qbittorrent
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin-linux-arm64 ./plugins/downloader/qbittorrent
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin-linux-amd64 ./plugins/downloader/transmission
@@ -52,6 +55,16 @@ package-pan115:
 	tar -czf dist/yijie-pan115-storage-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json pan115-plugin
 	rm -f dist/manifest.json dist/pan115-plugin
 
+package-quark:
+	@mkdir -p dist bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/quark-plugin ./plugins/datasource/quark
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/quark-plugin-arm64 ./plugins/datasource/quark
+	go run -ldflags "$(LDFLAGS)" ./plugins/datasource/quark --print-manifest > dist/manifest.json
+	tar -czf dist/yijie-quark-storage-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin quark-plugin
+	cp bin/quark-plugin-arm64 dist/quark-plugin
+	tar -czf dist/yijie-quark-storage-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json quark-plugin
+	rm -f dist/manifest.json dist/quark-plugin
+
 package-qbittorrent:
 	@mkdir -p dist bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/qbittorrent-plugin ./plugins/downloader/qbittorrent
@@ -82,7 +95,7 @@ package-aria2:
 	tar -czf dist/yijie-aria2-transfer-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json aria2-plugin
 	rm -f dist/manifest.json dist/aria2-plugin
 
-package-all: package-openlist package-pan115 package-qbittorrent package-transmission package-aria2
+package-all: package-openlist package-pan115 package-quark package-qbittorrent package-transmission package-aria2
 	go run ./cmd/gen-registry -dir dist -release "$(VERSION)" -out dist/registry.json -sums dist/SHA256SUMS.txt
 
 clean:

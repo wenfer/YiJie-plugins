@@ -9,6 +9,7 @@
 | 插件 | ID | 能力槽位 | 支持协议 | 说明 | 文档 |
 |---|---|---|---|---|---|
 | 115 网盘 | `pan115-storage` | `storage`、`transfer`、`auth.qrcode` | `magnet`、`ed2k`、`http`、`https`、`ftp`、`thunder` | 扫码登录、目录浏览、增量同步、直链/中转解析与离线下载 | [plugins/datasource/pan115](plugins/datasource/pan115) |
+| 夸克网盘 | `quark-storage` | `storage`、`auth.qrcode` | — | 扫码登录、目录浏览、增量同步、服务端代理原画直链与云端转码流 | [plugins/datasource/quark](plugins/datasource/quark) |
 | OpenList 桥接 | `openlist-bridge` | `storage` | — | 连接自建 OpenList 实例，提供目录浏览、增量变更枚举与直链/中转播放 | [plugins/datasource/openlist](plugins/datasource/openlist) |
 
 ### 下载器（`downloader`）
@@ -66,7 +67,8 @@ make clean
 ├── plugins/
 │   ├── datasource/
 │   │   ├── openlist/           # OpenList 桥接插件
-│   │   └── pan115/             # 115 网盘插件
+│   │   ├── pan115/             # 115 网盘插件
+│   │   └── quark/              # 夸克网盘插件
 │   └── downloader/
 │       ├── aria2/              # Aria2 下载器插件
 │       ├── qbittorrent/        # qBittorrent 下载器插件

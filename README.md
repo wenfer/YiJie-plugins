@@ -1,6 +1,6 @@
 # YiJie Plugins & SDK (`yijie.plugin.v2`)
 
-[YiJie](https://github.com/wenfer/YiJie) 媒体服务端的官方插件仓库与 `yijie.plugin.v2` Go SDK。所有插件均基于正交能力槽位构建，通过 Unix Domain Socket JSON-gRPC 与主服务通信，并在 Linux 5 层 OS 沙箱及出站代理白名单约束下运行。
+[YiJie](https://github.com/wenfer/YiJie) 媒体服务端的官方插件仓库与 `yijie.plugin.v2` Go SDK。所有插件均基于能力槽位构建，通过 Unix Domain Socket JSON-gRPC 与主服务通信，并在 Linux 沙箱及出站代理白名单约束下运行。
 
 ## 官方插件列表（`YY.WW.N` 同步发版，契约 `yijie.plugin.v2`）
 
@@ -8,17 +8,23 @@
 
 | 插件 | ID | 能力槽位 | 支持协议 | 说明 | 文档 |
 |---|---|---|---|---|---|
-| 115 网盘 | `pan115-storage` | `storage`、`transfer`、`auth.qrcode` | `magnet`、`ed2k`、`http`、`https`、`ftp`、`thunder` | 扫码登录、目录浏览、增量同步、直链/中转解析与离线下载 | [plugins/datasource/pan115](plugins/datasource/pan115) |
-| 夸克网盘 | `quark-storage` | `storage`、`auth.qrcode` | — | 扫码登录、目录浏览、增量同步、服务端代理原画直链与云端转码流 | [plugins/datasource/quark](plugins/datasource/quark) |
-| OpenList 桥接 | `openlist-bridge` | `storage` | — | 连接自建 OpenList 实例，提供目录浏览、增量变更枚举与直链/中转播放 | [plugins/datasource/openlist](plugins/datasource/openlist) |
+| 115 网盘 | `pan115-storage` | `storage`、`transfer`、`auth.qrcode` | `magnet`、`ed2k`、`http`、`https`、`ftp`、`thunder` | 挂载 115 网盘目录并播放，支持扫码登录与离线下载 | [plugins/datasource/pan115](plugins/datasource/pan115) |
+| 123 云盘 | `pan123-storage` | `storage` | — | 挂载 123 云盘目录并播放，支持直链与服务端中转 | [plugins/datasource/pan123](plugins/datasource/pan123) |
+| 阿里云盘 | `alipan-storage` | `storage`、`auth.qrcode` | — | 挂载阿里云盘目录并播放，支持扫码登录、原画直链与云端转码 | [plugins/datasource/alipan](plugins/datasource/alipan) |
+| PikPak | `pikpak-storage` | `storage`、`transfer` | `magnet`、`ed2k`、`http`、`https`、`ftp` | 挂载 PikPak 目录并播放，支持原画直链、云端转码与离线下载 | [plugins/datasource/pikpak](plugins/datasource/pikpak) |
+| 光鸭云盘 | `guangya-storage` | `storage`、`transfer` | `magnet`、`ed2k`、`http`、`https`、`ftp` | 挂载光鸭云盘目录并播放，支持直链、中转与离线下载 | [plugins/datasource/guangya](plugins/datasource/guangya) |
+| 清真云 | `halalcloud-storage` | `storage`、`transfer`、`auth.qrcode` | `magnet`、`ed2k`、`http`、`https`、`ftp` | 挂载清真云目录并播放，支持扫码登录、直链中转与离线下载 | [plugins/datasource/halalcloud](plugins/datasource/halalcloud) |
+| 夸克网盘 | `quark-storage` | `storage`、`auth.qrcode` | — | 挂载夸克网盘目录并播放，支持扫码登录、原画代理与云端转码 | [plugins/datasource/quark](plugins/datasource/quark) |
+| OpenList | `openlist-bridge` | `storage` | — | 连接 OpenList，浏览目录并支持直链或中转播放 | [plugins/datasource/openlist](plugins/datasource/openlist) |
 
 ### 下载器（`downloader`）
 
 | 插件 | ID | 能力槽位 | 支持协议 | 说明 | 文档 |
 |---|---|---|---|---|---|
-| qBittorrent | `qbittorrent-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 对接 WebUI v2，支持磁力/种子/链接提交、保种保护与路径映射 | [plugins/downloader/qbittorrent](plugins/downloader/qbittorrent) |
-| Transmission | `transmission-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 对接 Transmission RPC（自动 409 会话握手）、过滤未选文件与路径映射 | [plugins/downloader/transmission](plugins/downloader/transmission) |
-| Aria2 | `aria2-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 对接 JSON-RPC、磁力 `followedBy` GID 追踪与本地产物路径映射 | [plugins/downloader/aria2](plugins/downloader/aria2) |
+| qBittorrent | `qbittorrent-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 连接 qBittorrent 接收下载任务，完成后自动入库 | [plugins/downloader/qbittorrent](plugins/downloader/qbittorrent) |
+| Transmission | `transmission-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 连接 Transmission 接收下载任务，完成后自动入库 | [plugins/downloader/transmission](plugins/downloader/transmission) |
+| Aria2 | `aria2-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 连接 Aria2 接收下载任务，完成后自动入库 | [plugins/downloader/aria2](plugins/downloader/aria2) |
+| CloudDrive2 | `cd2-transfer` | `transfer` | `magnet`、`ed2k`、`http`、`https`、`ftp`、`thunder` | 连接 CloudDrive2 提交云下载任务，完成后自动入库 | [plugins/downloader/cd2](plugins/downloader/cd2) |
 
 ## 安装与使用
 
@@ -63,14 +69,21 @@ make clean
 │   ├── PLUGIN_DEVELOPMENT.md   # 第三方插件开发指南
 │   └── SDK_REFERENCE.md        # sdk/pluginv2 API 参考
 ├── internal/
-│   └── dlutil/                 # 下载器插件共用工具（路径映射、影片过滤、磁力/种子哈希解析）
+│   ├── dlutil/                 # 下载器插件共用工具（路径映射、影片过滤、磁力/种子哈希解析）
+│   └── grpcweb/                # 轻量 gRPC-Web 协议客户端
 ├── plugins/
 │   ├── datasource/
-│   │   ├── openlist/           # OpenList 桥接插件
+│   │   ├── alipan/             # 阿里云盘插件
+│   │   ├── guangya/            # 光鸭云盘插件
+│   │   ├── halalcloud/         # 清真云插件
+│   │   ├── openlist/           # OpenList 插件
 │   │   ├── pan115/             # 115 网盘插件
+│   │   ├── pan123/             # 123 云盘插件
+│   │   ├── pikpak/             # PikPak 插件
 │   │   └── quark/              # 夸克网盘插件
 │   └── downloader/
 │       ├── aria2/              # Aria2 下载器插件
+│       ├── cd2/                # CloudDrive2 云下载插件
 │       ├── qbittorrent/        # qBittorrent 下载器插件
 │       └── transmission/       # Transmission 下载器插件
 ├── sdk/

@@ -1,4 +1,4 @@
-# OpenList 网盘桥接插件 (`openlist-bridge`)
+# OpenList 插件 (`openlist-bridge`)
 
 - **插件 ID**：`openlist-bridge`
 - **发布版本**：跟随仓库 `YY.WW.N`（契约 `yijie.plugin.v2`）
@@ -8,12 +8,12 @@
 
 | 键 | 说明 | 示例 |
 |---|---|---|
-| `base_url` | 自建 OpenList 实例地址 | `http://192.168.1.10:5244` |
-| `username` / `password` | 登录账号密码（与 `token` 二选一） | — |
-| `token` | 静态访问令牌（填写后优先使用） | — |
-| `root_path` | 挂载根目录路径 | `/` |
-| `mode` | 交付模式：`redirect`（默认）或 `proxy` | `redirect` |
-| `ttl_sec` | 直链有效期（秒），默认 `300` | `300` |
+| `base_url` | OpenList 服务地址 | `http://192.168.1.10:5244` |
+| `username` / `password` | 登录账号密码（与访问令牌二选一） | — |
+| `token` | 访问令牌（填写后优先于用户名和密码使用） | — |
+| `root_path` | 根目录（支持目录选择器） | `/` |
+| `mode` | 播放模式：`redirect`（客户端直连）或 `proxy`（服务端中转） | `redirect` |
+| `ttl_sec` | 直链缓存时长（秒），留空默认 `300` | `300` |
 
 > 若 OpenList 部署在局域网 IP 或内网域名，请在 YiJie 系统设置的「局域网白名单」中放行对应主机名/IP。
 

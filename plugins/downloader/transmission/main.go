@@ -36,11 +36,11 @@ var pluginVersion = "dev"
 func transmissionManifest() pluginv2.Manifest {
 	return pluginv2.Manifest{
 		ID:              pluginIDTR,
-		Name:            "Transmission 下载器",
+		Name:            "Transmission",
 		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "transmission-plugin",
-		Description:     "连接 Transmission RPC，将磁力链接、种子与下载链接接入待入库并回传本地产物路径",
+		Description:     "连接 Transmission 接收下载任务，完成后自动入库",
 		Capabilities: []string{
 			pluginv2.CapabilityTransfer,
 		},
@@ -51,35 +51,34 @@ func transmissionManifest() pluginv2.Manifest {
 				Label:       "RPC 地址",
 				Type:        "string",
 				Required:    false,
-				Description: "Transmission RPC 地址，例如 http://192.168.1.10:9091",
+				Description: "例如 http://192.168.1.10:9091",
 			},
 			{
 				Key:         "username",
 				Label:       "用户名",
 				Type:        "string",
 				Required:    false,
-				Description: "RPC 登录用户名（未开启鉴权时可留空）",
+				Description: "未开启认证时可留空",
 			},
 			{
-				Key:         "password",
-				Label:       "密码",
-				Type:        "secret",
-				Required:    false,
-				Description: "RPC 登录密码",
+				Key:      "password",
+				Label:    "密码",
+				Type:     "secret",
+				Required: false,
 			},
 			{
 				Key:         "download_dir",
-				Label:       "下载保存路径",
+				Label:       "下载目录",
 				Type:        "string",
 				Required:    false,
-				Description: "可选覆盖默认下载目录（下载器视角路径）",
+				Description: "留空使用下载器默认目录，填写下载器内可见的路径",
 			},
 			{
 				Key:         "path_mappings",
 				Label:       "路径映射",
 				Type:        "string",
 				Required:    false,
-				Description: "容器路径与宿主机路径不一致时填写，每行一条：下载器前缀=宿主机前缀",
+				Description: "下载器与 YiJie 路径不一致时填写，每行一条：下载器路径=宿主机路径",
 			},
 			{
 				Key:         "delete_files_on_cancel",
@@ -87,7 +86,7 @@ func transmissionManifest() pluginv2.Manifest {
 				Type:        "bool",
 				Required:    false,
 				Default:     "false",
-				Description: "默认关闭以保护 PT 保种文件；开启后取消待入库任务将同时删除磁盘文件",
+				Description: "开启后取消任务会同时删除本地文件，PT 保种建议关闭",
 			},
 		},
 		Permissions: pluginv2.Permissions{
@@ -318,7 +317,7 @@ func (p *transmissionPlugin) SubmitTransfer(ctx context.Context, req pluginv2.Su
 	return &pluginv2.SubmitTransferResponse{
 		TransferID: strings.ToLower(strings.TrimSpace(ref.HashString)),
 		State:      pluginv2.TransferStateQueued,
-		Message:    "submitted to Transmission",
+		Message:    "已提交至 Transmission",
 	}, nil
 }
 
@@ -450,7 +449,7 @@ func (p *transmissionPlugin) CancelTransfer(ctx context.Context, req pluginv2.Ca
 		TransferID: id,
 		Canceled:   true,
 		State:      pluginv2.TransferStateCanceled,
-		Message:    "torrent removed from Transmission",
+		Message:    "已从 Transmission 移除任务",
 	}, nil
 }
 

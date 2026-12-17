@@ -98,25 +98,43 @@ jobs:
           # Host-native binary for --print-manifest
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-host ./plugins/datasource/openlist
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-host ./plugins/datasource/pan115
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan123-host ./plugins/datasource/pan123
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/alipan-host ./plugins/datasource/alipan
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/pikpak-host ./plugins/datasource/pikpak
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/guangya-host ./plugins/datasource/guangya
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/halalcloud-host ./plugins/datasource/halalcloud
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/quark-host ./plugins/datasource/quark
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-host ./plugins/downloader/qbittorrent
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-host ./plugins/downloader/transmission
           CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-host ./plugins/downloader/aria2
+          CGO_ENABLED=0 GOOS=linux GOARCH="$(go env GOARCH)" go build -trimpath -ldflags "$LDFLAGS" -o bin/cd2-host ./plugins/downloader/cd2
 
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/openlist-plugin ./plugins/datasource/openlist
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan115-plugin ./plugins/datasource/pan115
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/pan123-plugin ./plugins/datasource/pan123
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/alipan-plugin ./plugins/datasource/alipan
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/pikpak-plugin ./plugins/datasource/pikpak
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/guangya-plugin ./plugins/datasource/guangya
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/halalcloud-plugin ./plugins/datasource/halalcloud
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/quark-plugin ./plugins/datasource/quark
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/qbittorrent-plugin ./plugins/downloader/qbittorrent
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/transmission-plugin ./plugins/downloader/transmission
           CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/aria2-plugin ./plugins/downloader/aria2
+          CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o bin/cd2-plugin ./plugins/downloader/cd2
 
           for spec in \
             "openlist:openlist-bridge:openlist-plugin" \
             "pan115:pan115-storage:pan115-plugin" \
+            "pan123:pan123-storage:pan123-plugin" \
+            "alipan:alipan-storage:alipan-plugin" \
+            "pikpak:pikpak-storage:pikpak-plugin" \
+            "guangya:guangya-storage:guangya-plugin" \
+            "halalcloud:halalcloud-storage:halalcloud-plugin" \
             "quark:quark-storage:quark-plugin" \
             "qbittorrent:qbittorrent-transfer:qbittorrent-plugin" \
             "transmission:transmission-transfer:transmission-plugin" \
-            "aria2:aria2-transfer:aria2-plugin"; do
+            "aria2:aria2-transfer:aria2-plugin" \
+            "cd2:cd2-transfer:cd2-plugin"; do
             IFS=':' read -r mod pkg_id bin_name <<< "$spec"
             "./bin/${mod}-host" --print-manifest > dist/manifest.json
             cp "bin/${bin_name}" "dist/${bin_name}"

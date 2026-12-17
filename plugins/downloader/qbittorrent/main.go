@@ -41,11 +41,11 @@ var pluginVersion = "dev"
 func qbittorrentManifest() pluginv2.Manifest {
 	return pluginv2.Manifest{
 		ID:              pluginIDQB,
-		Name:            "qBittorrent 下载器",
+		Name:            "qBittorrent",
 		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "qbittorrent-plugin",
-		Description:     "连接 qBittorrent WebUI v2，将磁力链接、种子与下载链接接入待入库并回传本地产物路径",
+		Description:     "连接 qBittorrent 接收下载任务，完成后自动入库",
 		Capabilities: []string{
 			pluginv2.CapabilityTransfer,
 		},
@@ -56,43 +56,42 @@ func qbittorrentManifest() pluginv2.Manifest {
 				Label:       "WebUI 地址",
 				Type:        "string",
 				Required:    false,
-				Description: "qBittorrent WebUI 地址，例如 http://192.168.1.10:8080",
+				Description: "例如 http://192.168.1.10:8080",
 			},
 			{
 				Key:         "username",
 				Label:       "用户名",
 				Type:        "string",
 				Required:    false,
-				Description: "WebUI 登录用户名（开启本地免密时可留空）",
+				Description: "本地免密时可留空",
 			},
 			{
-				Key:         "password",
-				Label:       "密码",
-				Type:        "secret",
-				Required:    false,
-				Description: "WebUI 登录密码",
+				Key:      "password",
+				Label:    "密码",
+				Type:     "secret",
+				Required: false,
 			},
 			{
 				Key:         "category",
-				Label:       "默认分类",
+				Label:       "任务分类",
 				Type:        "string",
 				Required:    false,
 				Default:     "yijie",
-				Description: "提交任务时附加的 qBittorrent 分类名称",
+				Description: "提交到 qBittorrent 时附加的分类名",
 			},
 			{
 				Key:         "save_path",
-				Label:       "下载保存路径",
+				Label:       "下载目录",
 				Type:        "string",
 				Required:    false,
-				Description: "可选覆盖下载器默认保存目录（下载器视角路径）",
+				Description: "留空使用下载器默认目录，填写下载器内可见的路径",
 			},
 			{
 				Key:         "path_mappings",
 				Label:       "路径映射",
 				Type:        "string",
 				Required:    false,
-				Description: "容器路径与宿主机路径不一致时填写，每行一条：下载器前缀=宿主机前缀",
+				Description: "下载器与 YiJie 路径不一致时填写，每行一条：下载器路径=宿主机路径",
 			},
 			{
 				Key:         "delete_files_on_cancel",
@@ -100,7 +99,7 @@ func qbittorrentManifest() pluginv2.Manifest {
 				Type:        "bool",
 				Required:    false,
 				Default:     "false",
-				Description: "默认关闭以保护 PT 保种文件；开启后取消待入库任务将同时删除磁盘文件",
+				Description: "开启后取消任务会同时删除本地文件，PT 保种建议关闭",
 			},
 		},
 		Permissions: pluginv2.Permissions{
@@ -374,7 +373,7 @@ func (p *qbittorrentPlugin) SubmitTransfer(ctx context.Context, req pluginv2.Sub
 	return &pluginv2.SubmitTransferResponse{
 		TransferID: transferID,
 		State:      pluginv2.TransferStateQueued,
-		Message:    "submitted to qBittorrent",
+		Message:    "已提交至 qBittorrent",
 	}, nil
 }
 
@@ -499,7 +498,7 @@ func (p *qbittorrentPlugin) CancelTransfer(ctx context.Context, req pluginv2.Can
 				TransferID: id,
 				Canceled:   true,
 				State:      pluginv2.TransferStateCanceled,
-				Message:    "torrent already absent",
+				Message:    "任务已不存在",
 			}, nil
 		}
 		hash = torrents[0].Hash
@@ -524,7 +523,7 @@ func (p *qbittorrentPlugin) CancelTransfer(ctx context.Context, req pluginv2.Can
 		TransferID: id,
 		Canceled:   true,
 		State:      pluginv2.TransferStateCanceled,
-		Message:    "torrent removed from qBittorrent",
+		Message:    "已从 qBittorrent 移除任务",
 	}, nil
 }
 

@@ -48,7 +48,7 @@ func pan115Manifest() pluginv2.Manifest {
 		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "pan115-plugin",
-		Description:     "提供 115 网盘扫码登录、目录浏览、直链解析与离线下载",
+		Description:     "挂载 115 网盘目录并播放，支持扫码登录与离线下载",
 		Capabilities: []string{
 			pluginv2.CapabilityStorage,
 			pluginv2.CapabilityTransfer,
@@ -62,7 +62,7 @@ func pan115Manifest() pluginv2.Manifest {
 				Type:        "secret",
 				Required:    false,
 				AuthMethod:  "qrcode",
-				Description: "唯一需要提供的 115 凭据：支持点击「扫码获取」自动登录，或直接粘贴浏览器复制的完整 Cookie",
+				Description: "支持扫码登录，或粘贴浏览器中的完整 Cookie",
 			},
 			{
 				Key:         "root_path",
@@ -70,7 +70,7 @@ func pan115Manifest() pluginv2.Manifest {
 				Type:        "remote_dir",
 				Required:    false,
 				Default:     "/",
-				Description: "通过目录选择器按当前 Cookie 自动拉取；默认 / 表示网盘根目录",
+				Description: "留空或 / 表示网盘根目录",
 			},
 			{
 				Key:         "offline_dir",
@@ -78,16 +78,16 @@ func pan115Manifest() pluginv2.Manifest {
 				Type:        "remote_dir",
 				Required:    false,
 				Default:     "/",
-				Description: "通过目录选择器按当前 Cookie 自动拉取；默认 / 表示使用账号默认离线目录",
+				Description: "留空或 / 表示使用账号默认离线目录",
 			},
 			{
 				Key:         "mode",
-				Label:       "默认交付模式",
+				Label:       "播放模式",
 				Type:        "select",
 				Required:    false,
 				Default:     pluginv2.DeliveryModeProxy,
 				Options:     []string{pluginv2.DeliveryModeProxy, pluginv2.DeliveryModeRedirect},
-				Description: "proxy（服务端中转，兼容性最好）或 redirect（302 客户端直连 115 CDN，需客户端与服务端同网络出口）",
+				Description: "proxy：服务端中转，兼容性最好；redirect：客户端直连，需与服务端同网络出口",
 			},
 		},
 		Permissions: pluginv2.Permissions{

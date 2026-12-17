@@ -14,14 +14,12 @@
 
 ## 配置项
 
-`cookie` 是用户唯一需要提供的 115 凭据（支持扫码登录，或直接粘贴浏览器复制的完整 Cookie 请求头）；其余配置项均通过交互选择器完成（旧版 `root_cid`、`offline_dir_cid`、`user_agent`、`qr_app` 仍保持向后兼容）：
-
 | 键 | 说明 | 默认值 |
 |---|---|---|
-| `cookie` | 登录 Cookie（唯一需要提供的 115 凭据：扫码自动写入或粘贴浏览器完整 Cookie） | — |
-| `root_path` | 浏览与挂载起始目录（`remote_dir` 选择器按 Cookie 自动拉取） | `/` |
-| `offline_dir` | 离线任务保存目录（`remote_dir` 选择器按 Cookie 自动拉取） | `/` |
-| `mode` | 默认交付模式：`proxy`（服务端中转）或 `redirect`（客户端 302 直连 115 CDN，需客户端与服务端同网络出口） | `proxy` |
+| `cookie` | 登录 Cookie：支持扫码登录，或粘贴浏览器中的完整 Cookie | — |
+| `root_path` | 根目录：留空或 `/` 表示网盘根目录 | `/` |
+| `offline_dir` | 离线保存目录：留空或 `/` 表示使用账号默认离线目录 | `/` |
+| `mode` | 播放模式：`proxy`（服务端中转）或 `redirect`（客户端直连，需与服务端同网络出口） | `proxy` |
 
 ## 构建打包
 

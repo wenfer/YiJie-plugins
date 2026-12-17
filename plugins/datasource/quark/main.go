@@ -42,7 +42,7 @@ func quarkManifest() pluginv2.Manifest {
 		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "quark-plugin",
-		Description:     "提供夸克网盘扫码登录、目录浏览、增量同步与服务端代理直链/转码播放",
+		Description:     "挂载夸克网盘目录并播放，支持扫码登录、原画代理与云端转码",
 		Capabilities: []string{
 			pluginv2.CapabilityStorage,
 			pluginv2.CapabilityQRAuth,
@@ -54,7 +54,7 @@ func quarkManifest() pluginv2.Manifest {
 				Type:        "secret",
 				Required:    false,
 				AuthMethod:  "qrcode",
-				Description: "唯一需要提供的夸克凭据：支持点击「扫码获取」自动登录，或直接粘贴浏览器复制的完整 Cookie",
+				Description: "支持扫码登录，或粘贴浏览器中的完整 Cookie",
 			},
 			{
 				Key:         "root_path",
@@ -62,16 +62,16 @@ func quarkManifest() pluginv2.Manifest {
 				Type:        "remote_dir",
 				Required:    false,
 				Default:     "/",
-				Description: "通过目录选择器按当前 Cookie 自动拉取；默认 / 表示网盘根目录",
+				Description: "留空或 / 表示网盘根目录",
 			},
 			{
 				Key:         "mode",
-				Label:       "默认播放模式",
+				Label:       "播放模式",
 				Type:        "select",
 				Required:    false,
 				Default:     pluginv2.DeliveryModeProxy,
 				Options:     []string{pluginv2.DeliveryModeProxy, pluginv2.StreamKindTranscoded},
-				Description: "proxy（原画服务端代理，突破直链 Cookie 校验，大文件超限时自动回退云端转码）或 transcoded（云端 HLS 转码流）",
+				Description: "proxy：服务端代理播原画，大文件受限时自动切转码；transcoded：云端转码流",
 			},
 		},
 		Permissions: pluginv2.Permissions{

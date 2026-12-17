@@ -37,11 +37,11 @@ var pluginVersion = "dev"
 func aria2Manifest() pluginv2.Manifest {
 	return pluginv2.Manifest{
 		ID:              pluginIDAria2,
-		Name:            "Aria2 下载器",
+		Name:            "Aria2",
 		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "aria2-plugin",
-		Description:     "连接 Aria2 JSON-RPC，将磁力链接、种子与下载链接接入待入库并回传本地产物路径",
+		Description:     "连接 Aria2 接收下载任务，完成后自动入库",
 		Capabilities: []string{
 			pluginv2.CapabilityTransfer,
 		},
@@ -52,28 +52,28 @@ func aria2Manifest() pluginv2.Manifest {
 				Label:       "RPC 地址",
 				Type:        "string",
 				Required:    false,
-				Description: "Aria2 JSON-RPC 地址，例如 http://192.168.1.10:6800",
+				Description: "例如 http://192.168.1.10:6800",
 			},
 			{
 				Key:         "rpc_secret",
 				Label:       "RPC 密钥",
 				Type:        "secret",
 				Required:    false,
-				Description: "Aria2 启动参数 --rpc-secret 配置的密钥（未配置时可留空）",
+				Description: "对应 --rpc-secret，未设置时可留空",
 			},
 			{
 				Key:         "download_dir",
-				Label:       "下载保存路径",
+				Label:       "下载目录",
 				Type:        "string",
 				Required:    false,
-				Description: "可选覆盖默认下载目录（下载器视角路径）",
+				Description: "留空使用下载器默认目录，填写下载器内可见的路径",
 			},
 			{
 				Key:         "path_mappings",
 				Label:       "路径映射",
 				Type:        "string",
 				Required:    false,
-				Description: "容器路径与宿主机路径不一致时填写，每行一条：下载器前缀=宿主机前缀",
+				Description: "下载器与 YiJie 路径不一致时填写，每行一条：下载器路径=宿主机路径",
 			},
 		},
 		Permissions: pluginv2.Permissions{
@@ -269,7 +269,7 @@ func (p *aria2Plugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitTra
 	return &pluginv2.SubmitTransferResponse{
 		TransferID: gid,
 		State:      pluginv2.TransferStateQueued,
-		Message:    "submitted to Aria2",
+		Message:    "已提交至 Aria2",
 	}, nil
 }
 
@@ -393,7 +393,7 @@ func (p *aria2Plugin) CancelTransfer(ctx context.Context, req pluginv2.CancelTra
 		TransferID: id,
 		Canceled:   true,
 		State:      pluginv2.TransferStateCanceled,
-		Message:    "task removed from Aria2",
+		Message:    "已从 Aria2 移除任务",
 	}, nil
 }
 

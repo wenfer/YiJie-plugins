@@ -1,4 +1,4 @@
-# qBittorrent 下载器插件 (`qbittorrent-transfer`)
+# qBittorrent 插件 (`qbittorrent-transfer`)
 
 - **插件 ID**：`qbittorrent-transfer`
 - **发布版本**：跟随仓库 `YY.WW.N`（契约 `yijie.plugin.v2`）
@@ -11,10 +11,10 @@
 |---|---|---|
 | `base_url` | qBittorrent WebUI 地址 | `http://192.168.1.10:8080` |
 | `username` / `password` | WebUI 登录账号与密码（本地免密时可留空） | — |
-| `category` | 附加分类名称，默认 `yijie` | `yijie` |
-| `save_path` | 可选覆盖默认下载目录（下载器视角路径） | `/downloads/yijie` |
-| `path_mappings` | 下载器路径到 YiJie 宿主机路径映射（每行一条 `下载器前缀=宿主机前缀`） | `/downloads=/mnt/media/downloads` |
-| `delete_files_on_cancel` | 取消任务时删除磁盘文件，默认 `false` 保护 PT 保种 | `false` |
+| `category` | 任务分类，默认 `yijie` | `yijie` |
+| `save_path` | 下载目录（留空使用下载器默认目录，填写下载器内可见的路径） | `/downloads/yijie` |
+| `path_mappings` | 路径映射（每行一条：`下载器路径=宿主机路径`） | `/downloads=/mnt/media/downloads` |
+| `delete_files_on_cancel` | 取消任务时删除文件（开启后会删除本地文件，PT 保种建议关闭） | `false` |
 
 ## 配合 YiJie 入库 checklist
 

@@ -60,11 +60,17 @@ var archivePlatformRe = regexp.MustCompile(`-([a-z0-9]+)-([a-z0-9_]+)\.tar\.gz$`
 
 var pluginHomepageDirs = map[string]string{
 	"pan115-storage":        "plugins/datasource/pan115",
+	"pan123-storage":        "plugins/datasource/pan123",
+	"alipan-storage":        "plugins/datasource/alipan",
+	"pikpak-storage":        "plugins/datasource/pikpak",
+	"guangya-storage":       "plugins/datasource/guangya",
+	"halalcloud-storage":    "plugins/datasource/halalcloud",
 	"quark-storage":         "plugins/datasource/quark",
 	"openlist-bridge":       "plugins/datasource/openlist",
 	"qbittorrent-transfer":  "plugins/downloader/qbittorrent",
 	"transmission-transfer": "plugins/downloader/transmission",
 	"aria2-transfer":        "plugins/downloader/aria2",
+	"cd2-transfer":          "plugins/downloader/cd2",
 }
 
 func main() {

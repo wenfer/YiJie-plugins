@@ -85,9 +85,9 @@ func openlistManifest() pluginv2.Manifest {
 				Label:       "播放模式",
 				Type:        "select",
 				Required:    false,
-				Default:     pluginv2.DeliveryModeRedirect,
-				Options:     []string{pluginv2.DeliveryModeRedirect, pluginv2.DeliveryModeProxy},
-				Description: "redirect：客户端直连；proxy：服务端中转",
+				Default:     pluginv2.PlaybackModeLabelRedirect,
+				Options:     []string{pluginv2.PlaybackModeLabelRedirect, pluginv2.PlaybackModeLabelProxy},
+				Description: "默认客户端直连，网络受限时可改用服务端中转",
 			},
 			{
 				Key:         "ttl_sec",
@@ -159,10 +159,7 @@ func (p *openListPlugin) Configure(_ context.Context, raw map[string]string) err
 		rootPath = path.Clean("/" + rootPath)
 	}
 
-	mode := strings.ToLower(strings.TrimSpace(raw["mode"]))
-	if mode != pluginv2.DeliveryModeProxy {
-		mode = pluginv2.DeliveryModeRedirect
-	}
+	mode := pluginv2.NormalizePlaybackMode(raw["mode"], false, pluginv2.DeliveryModeRedirect)
 
 	ttlSec := defaultOpenListTTL
 	if rawTTL := strings.TrimSpace(raw["ttl_sec"]); rawTTL != "" {
@@ -373,9 +370,8 @@ func (p *openListPlugin) ResolveStream(ctx context.Context, req pluginv2.Resolve
 	}
 
 	mode := cfg.mode
-	pref := strings.ToLower(strings.TrimSpace(req.PreferredMode))
-	if pref == pluginv2.DeliveryModeProxy || pref == pluginv2.DeliveryModeRedirect {
-		mode = pref
+	if strings.TrimSpace(req.PreferredMode) != "" {
+		mode = pluginv2.NormalizePlaybackMode(req.PreferredMode, false, cfg.mode)
 	}
 
 	return &pluginv2.ResolveStreamResponse{

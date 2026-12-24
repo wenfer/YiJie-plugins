@@ -81,9 +81,9 @@ func pan123Manifest() pluginv2.Manifest {
 				Label:       "播放模式",
 				Type:        "select",
 				Required:    false,
-				Default:     pluginv2.DeliveryModeRedirect,
-				Options:     []string{pluginv2.DeliveryModeRedirect, pluginv2.DeliveryModeProxy},
-				Description: "redirect：客户端直连；proxy：服务端中转",
+				Default:     pluginv2.PlaybackModeLabelRedirect,
+				Options:     []string{pluginv2.PlaybackModeLabelRedirect, pluginv2.PlaybackModeLabelProxy},
+				Description: "默认客户端直连，网络受限时可改用服务端中转",
 			},
 		},
 		Permissions: pluginv2.Permissions{
@@ -178,10 +178,7 @@ func (p *pan123Plugin) Configure(_ context.Context, cfg map[string]string) error
 	clientSecret := strings.TrimSpace(cfg["client_secret"])
 	rootConfig := normalizeDirConfig(cfg["root_path"], "/")
 
-	mode := strings.ToLower(strings.TrimSpace(cfg["mode"]))
-	if mode != pluginv2.DeliveryModeProxy {
-		mode = pluginv2.DeliveryModeRedirect
-	}
+	mode := pluginv2.NormalizePlaybackMode(cfg["mode"], false, pluginv2.DeliveryModeRedirect)
 
 	var built pan123Backend
 	if clientID != "" && clientSecret != "" {
@@ -558,11 +555,8 @@ func (p *pan123Plugin) ResolveStream(ctx context.Context, req pluginv2.ResolveSt
 	}
 
 	mode := defaultMode
-	switch strings.ToLower(strings.TrimSpace(req.PreferredMode)) {
-	case pluginv2.DeliveryModeProxy:
-		mode = pluginv2.DeliveryModeProxy
-	case pluginv2.DeliveryModeRedirect:
-		mode = pluginv2.DeliveryModeRedirect
+	if strings.TrimSpace(req.PreferredMode) != "" {
+		mode = pluginv2.NormalizePlaybackMode(req.PreferredMode, false, defaultMode)
 	}
 
 	nowUnix := p.now().Unix()

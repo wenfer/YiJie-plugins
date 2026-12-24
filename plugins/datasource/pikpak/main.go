@@ -100,9 +100,9 @@ func pikpakManifest() pluginv2.Manifest {
 				Label:       "播放模式",
 				Type:        "select",
 				Required:    false,
-				Default:     pluginv2.DeliveryModeRedirect,
-				Options:     []string{pluginv2.DeliveryModeRedirect, pluginv2.DeliveryModeProxy, pluginv2.StreamKindTranscoded},
-				Description: "redirect：客户端直连；proxy：服务端中转；transcoded：云端转码流",
+				Default:     pluginv2.PlaybackModeLabelRedirect,
+				Options:     []string{pluginv2.PlaybackModeLabelRedirect, pluginv2.PlaybackModeLabelProxy, pluginv2.PlaybackModeLabelTranscoded},
+				Description: "支持客户端直连、服务端中转或云端转码播放",
 			},
 		},
 		Permissions: pluginv2.Permissions{
@@ -214,12 +214,7 @@ func (p *pikpakPlugin) Configure(_ context.Context, cfg map[string]string) error
 	rootConfig := normalizeDirConfig(cfg["root_path"], "/")
 	offlineConfig := normalizeDirConfig(cfg["offline_dir"], "/")
 
-	mode := strings.ToLower(strings.TrimSpace(cfg["mode"]))
-	switch mode {
-	case pluginv2.DeliveryModeProxy, pluginv2.StreamKindTranscoded:
-	default:
-		mode = pluginv2.DeliveryModeRedirect
-	}
+	mode := pluginv2.NormalizePlaybackMode(cfg["mode"], true, pluginv2.DeliveryModeRedirect)
 
 	var built pikpakBackend
 	if refreshToken != "" || (username != "" && password != "") {
@@ -564,13 +559,8 @@ func (p *pikpakPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveSt
 	}
 
 	mode := defaultMode
-	switch strings.ToLower(strings.TrimSpace(req.PreferredMode)) {
-	case pluginv2.DeliveryModeProxy:
-		mode = pluginv2.DeliveryModeProxy
-	case pluginv2.DeliveryModeRedirect:
-		mode = pluginv2.DeliveryModeRedirect
-	case pluginv2.StreamKindTranscoded:
-		mode = pluginv2.StreamKindTranscoded
+	if strings.TrimSpace(req.PreferredMode) != "" {
+		mode = pluginv2.NormalizePlaybackMode(req.PreferredMode, true, defaultMode)
 	}
 
 	nowUnix := p.now().Unix()

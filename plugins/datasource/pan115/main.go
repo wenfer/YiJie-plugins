@@ -94,9 +94,9 @@ func pan115Manifest() pluginv2.Manifest {
 				Label:       "播放模式",
 				Type:        "select",
 				Required:    false,
-				Default:     pluginv2.DeliveryModeProxy,
-				Options:     []string{pluginv2.DeliveryModeProxy, pluginv2.DeliveryModeRedirect},
-				Description: "proxy：服务端中转，兼容性最好；redirect：客户端直连，需与服务端同网络出口",
+				Default:     pluginv2.PlaybackModeLabelProxy,
+				Options:     []string{pluginv2.PlaybackModeLabelProxy, pluginv2.PlaybackModeLabelRedirect},
+				Description: "默认服务端中转；客户端直连需与服务端同网络出口",
 			},
 		},
 		Permissions: pluginv2.Permissions{
@@ -412,10 +412,7 @@ func (p *pan115Plugin) Configure(_ context.Context, cfg map[string]string) error
 		ua = defaultUA
 	}
 
-	mode := strings.ToLower(strings.TrimSpace(cfg["mode"]))
-	if mode != pluginv2.DeliveryModeRedirect {
-		mode = pluginv2.DeliveryModeProxy
-	}
+	mode := pluginv2.NormalizePlaybackMode(cfg["mode"], false, pluginv2.DeliveryModeProxy)
 
 	qrApp := normalizeQRLoginApp(cfg["qr_app"])
 
@@ -988,11 +985,8 @@ func (p *pan115Plugin) ResolveStream(_ context.Context, req pluginv2.ResolveStre
 	}
 
 	deliveryMode := defaultMode
-	switch strings.ToLower(strings.TrimSpace(req.PreferredMode)) {
-	case pluginv2.DeliveryModeProxy:
-		deliveryMode = pluginv2.DeliveryModeProxy
-	case pluginv2.DeliveryModeRedirect:
-		deliveryMode = pluginv2.DeliveryModeRedirect
+	if strings.TrimSpace(req.PreferredMode) != "" {
+		deliveryMode = pluginv2.NormalizePlaybackMode(req.PreferredMode, false, defaultMode)
 	}
 
 	clientUA := strings.TrimSpace(req.UserAgent)

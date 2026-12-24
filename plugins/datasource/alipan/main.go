@@ -62,7 +62,7 @@ func alipanManifest() pluginv2.Manifest {
 				Type:        "secret",
 				Required:    false,
 				AuthMethod:  "qrcode",
-				Description: "配置开放平台应用后可扫码获取，或直接粘贴 Refresh Token",
+				Description: "配置开放平台应用后可扫码登录，或直接粘贴刷新令牌",
 			},
 			{
 				Key:         "client_id",
@@ -90,9 +90,9 @@ func alipanManifest() pluginv2.Manifest {
 				Label:       "网盘空间",
 				Type:        "select",
 				Required:    false,
-				Default:     "resource",
-				Options:     []string{"resource", "backup"},
-				Description: "resource：资源库；backup：备份盘",
+				Default:     "资源库",
+				Options:     []string{"资源库", "备份盘"},
+				Description: "选择挂载资源库或备份盘",
 			},
 			{
 				Key:         "root_path",
@@ -107,9 +107,9 @@ func alipanManifest() pluginv2.Manifest {
 				Label:       "播放模式",
 				Type:        "select",
 				Required:    false,
-				Default:     pluginv2.DeliveryModeRedirect,
-				Options:     []string{pluginv2.DeliveryModeRedirect, pluginv2.DeliveryModeProxy, pluginv2.StreamKindTranscoded},
-				Description: "redirect：客户端直连；proxy：服务端中转；transcoded：云端转码流",
+				Default:     pluginv2.PlaybackModeLabelRedirect,
+				Options:     []string{pluginv2.PlaybackModeLabelRedirect, pluginv2.PlaybackModeLabelProxy, pluginv2.PlaybackModeLabelTranscoded},
+				Description: "支持客户端直连、服务端中转或云端转码播放",
 			},
 		},
 		Permissions: pluginv2.Permissions{
@@ -224,17 +224,15 @@ func (p *alipanPlugin) Configure(_ context.Context, cfg map[string]string) error
 	oauthTokenURL := strings.TrimSpace(cfg["oauth_token_url"])
 
 	driveType := strings.ToLower(strings.TrimSpace(cfg["drive_type"]))
-	if driveType != "backup" {
+	switch driveType {
+	case "backup", "备份盘":
+		driveType = "backup"
+	default:
 		driveType = "resource"
 	}
 	rootConfig := normalizeDirConfig(cfg["root_path"], "/")
 
-	mode := strings.ToLower(strings.TrimSpace(cfg["mode"]))
-	switch mode {
-	case pluginv2.DeliveryModeProxy, pluginv2.StreamKindTranscoded:
-	default:
-		mode = pluginv2.DeliveryModeRedirect
-	}
+	mode := pluginv2.NormalizePlaybackMode(cfg["mode"], true, pluginv2.DeliveryModeRedirect)
 
 	var built alipanBackend
 	hasRefreshMethod := (clientID != "" && clientSecret != "") || oauthTokenURL != ""
@@ -736,13 +734,8 @@ func (p *alipanPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveSt
 	}
 
 	mode := defaultMode
-	switch strings.ToLower(strings.TrimSpace(req.PreferredMode)) {
-	case pluginv2.DeliveryModeProxy:
-		mode = pluginv2.DeliveryModeProxy
-	case pluginv2.DeliveryModeRedirect:
-		mode = pluginv2.DeliveryModeRedirect
-	case pluginv2.StreamKindTranscoded:
-		mode = pluginv2.StreamKindTranscoded
+	if strings.TrimSpace(req.PreferredMode) != "" {
+		mode = pluginv2.NormalizePlaybackMode(req.PreferredMode, true, defaultMode)
 	}
 
 	nowUnix := p.now().Unix()

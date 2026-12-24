@@ -242,3 +242,34 @@ func TestTransferSchemesValidationAndMatching(t *testing.T) {
 		t.Fatalf("expected wildcard scheme match")
 	}
 }
+
+func TestNormalizePlaybackMode(t *testing.T) {
+	cases := []struct {
+		raw             string
+		allowTranscoded bool
+		defaultMode     string
+		want            string
+	}{
+		{"", true, DeliveryModeRedirect, DeliveryModeRedirect},
+		{"  ", false, DeliveryModeProxy, DeliveryModeProxy},
+		{PlaybackModeLabelRedirect, true, DeliveryModeProxy, DeliveryModeRedirect},
+		{"直链播放", true, DeliveryModeProxy, DeliveryModeRedirect},
+		{"直连", false, DeliveryModeProxy, DeliveryModeRedirect},
+		{"REDIRECT", true, DeliveryModeProxy, DeliveryModeRedirect},
+		{PlaybackModeLabelProxy, true, DeliveryModeRedirect, DeliveryModeProxy},
+		{"服务端代理", false, DeliveryModeRedirect, DeliveryModeProxy},
+		{"代理", false, DeliveryModeRedirect, DeliveryModeProxy},
+		{" Proxy ", false, DeliveryModeRedirect, DeliveryModeProxy},
+		{PlaybackModeLabelTranscoded, true, DeliveryModeRedirect, StreamKindTranscoded},
+		{"云端转码流", true, DeliveryModeRedirect, StreamKindTranscoded},
+		{"TRANSCODED", true, DeliveryModeRedirect, StreamKindTranscoded},
+		{PlaybackModeLabelTranscoded, false, DeliveryModeRedirect, DeliveryModeRedirect},
+		{"transcoded", false, DeliveryModeProxy, DeliveryModeProxy},
+		{"unknown", true, DeliveryModeProxy, DeliveryModeProxy},
+	}
+	for _, tc := range cases {
+		if got := NormalizePlaybackMode(tc.raw, tc.allowTranscoded, tc.defaultMode); got != tc.want {
+			t.Errorf("NormalizePlaybackMode(%q, %v, %q) = %q, want %q", tc.raw, tc.allowTranscoded, tc.defaultMode, got, tc.want)
+		}
+	}
+}

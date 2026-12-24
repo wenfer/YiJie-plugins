@@ -251,4 +251,22 @@ func TestAlipanQRAuthAndStorageFlows(t *testing.T) {
 	if err != nil || len(listedBak.Entries) != 1 || usedDriveID != "drv-bak" {
 		t.Fatalf("unexpected backup drive ListDir: %+v usedDriveID=%s err=%v", listedBak, usedDriveID, err)
 	}
+
+	// Verify Chinese drive_type & mode labels.
+	if _, err := cli.Handshake(ctx, pluginv2.HandshakeRequest{
+		CoreVersion:     "test",
+		ContractVersion: pluginv2.ContractVersion,
+		Config: map[string]string{
+			"refresh_token":   "ref-ext",
+			"oauth_token_url": srv.URL + "/custom-oauth",
+			"drive_type":      "备份盘",
+			"mode":            pluginv2.PlaybackModeLabelProxy,
+		},
+	}); err != nil {
+		t.Fatalf("Chinese config Handshake failed: %v", err)
+	}
+	listedBakCN, err := cli.ListDir(ctx, pluginv2.ListDirRequest{Path: "/"})
+	if err != nil || len(listedBakCN.Entries) != 1 || usedDriveID != "drv-bak" {
+		t.Fatalf("unexpected Chinese backup drive ListDir: %+v usedDriveID=%s err=%v", listedBakCN, usedDriveID, err)
+	}
 }

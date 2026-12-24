@@ -14,7 +14,7 @@
 | PikPak | `pikpak-storage` | `storage`、`transfer` | `magnet`、`ed2k`、`http`、`https`、`ftp` | 挂载 PikPak 目录并播放，支持原画直链、云端转码与离线下载 | [plugins/datasource/pikpak](plugins/datasource/pikpak) |
 | 光鸭云盘 | `guangya-storage` | `storage`、`transfer` | `magnet`、`ed2k`、`http`、`https`、`ftp` | 挂载光鸭云盘目录并播放，支持直链、中转与离线下载 | [plugins/datasource/guangya](plugins/datasource/guangya) |
 | 清真云 | `halalcloud-storage` | `storage`、`transfer`、`auth.qrcode` | `magnet`、`ed2k`、`http`、`https`、`ftp` | 挂载清真云目录并播放，支持扫码登录、直链中转与离线下载 | [plugins/datasource/halalcloud](plugins/datasource/halalcloud) |
-| 夸克网盘 | `quark-storage` | `storage`、`auth.qrcode` | — | 挂载夸克网盘目录并播放，支持扫码登录、原画代理与云端转码 | [plugins/datasource/quark](plugins/datasource/quark) |
+| 夸克网盘 | `quark-storage` | `storage`、`auth.qrcode` | — | 挂载夸克网盘目录并播放，支持 TV 直连、扫码登录与云端转码 | [plugins/datasource/quark](plugins/datasource/quark) |
 | OpenList | `openlist-bridge` | `storage` | — | 连接 OpenList，浏览目录并支持直链或中转播放 | [plugins/datasource/openlist](plugins/datasource/openlist) |
 
 ### 下载器（`downloader`）

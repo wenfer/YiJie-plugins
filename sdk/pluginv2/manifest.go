@@ -226,6 +226,24 @@ func SupportsTransferScheme(transferSchemes []string, scheme string) bool {
 	return false
 }
 
+// NormalizePlaybackMode normalizes a ConfigSchema or PreferredMode value (including Chinese labels
+// and legacy English identifiers) to the canonical DeliveryMode / StreamKind protocol constant.
+func NormalizePlaybackMode(raw string, allowTranscoded bool, defaultMode string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case DeliveryModeRedirect, PlaybackModeLabelRedirect, "直链播放", "直连":
+		return DeliveryModeRedirect
+	case DeliveryModeProxy, PlaybackModeLabelProxy, "服务端代理", "代理":
+		return DeliveryModeProxy
+	case StreamKindTranscoded, PlaybackModeLabelTranscoded, "云端转码流":
+		if allowTranscoded {
+			return StreamKindTranscoded
+		}
+		return defaultMode
+	default:
+		return defaultMode
+	}
+}
+
 func validatePermissions(p Permissions) error {
 	for _, rawDomain := range p.NetworkDomains {
 		d := strings.ToLower(strings.TrimSpace(rawDomain))

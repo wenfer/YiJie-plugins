@@ -174,26 +174,44 @@ func TestManifestValidation(t *testing.T) {
 		t.Fatalf("printed manifest invalid: %v", err)
 	}
 
-	if len(m.ConfigSchema) != 3 {
-		t.Fatalf("expected 3 simplified ConfigSchema fields, got %d: %+v", len(m.ConfigSchema), m.ConfigSchema)
+	if len(m.ConfigSchema) != 5 {
+		t.Fatalf("expected 5 ConfigSchema fields, got %d: %+v", len(m.ConfigSchema), m.ConfigSchema)
 	}
-	wantKeys := []string{"cookie", "root_path", "mode"}
+	wantKeys := []string{"refresh_token", "device_id", "cookie", "root_path", "mode"}
 	for i, f := range m.ConfigSchema {
 		if f.Key != wantKeys[i] {
 			t.Fatalf("ConfigSchema[%d].Key = %q, want %q", i, f.Key, wantKeys[i])
 		}
-		if f.Type == "string" {
-			t.Fatalf("unexpected free-text string ConfigField %q", f.Key)
-		}
 	}
 	if m.ConfigSchema[0].Type != "secret" || m.ConfigSchema[0].AuthMethod != "qrcode" {
-		t.Fatalf("unexpected cookie field: %+v", m.ConfigSchema[0])
+		t.Fatalf("unexpected refresh_token field: %+v", m.ConfigSchema[0])
 	}
-	if m.ConfigSchema[1].Type != "remote_dir" || m.ConfigSchema[1].Default != "/" {
-		t.Fatalf("unexpected root_path field: %+v", m.ConfigSchema[1])
+	if m.ConfigSchema[1].Type != "string" {
+		t.Fatalf("unexpected device_id field: %+v", m.ConfigSchema[1])
 	}
-	if m.ConfigSchema[2].Type != "select" || len(m.ConfigSchema[2].Options) != 2 {
-		t.Fatalf("unexpected mode field: %+v", m.ConfigSchema[2])
+	if m.ConfigSchema[2].Type != "secret" {
+		t.Fatalf("unexpected cookie field: %+v", m.ConfigSchema[2])
+	}
+	if m.ConfigSchema[3].Type != "remote_dir" || m.ConfigSchema[3].Default != "/" {
+		t.Fatalf("unexpected root_path field: %+v", m.ConfigSchema[3])
+	}
+	if m.ConfigSchema[4].Type != "select" || m.ConfigSchema[4].Default != pluginv2.PlaybackModeLabelRedirect || len(m.ConfigSchema[4].Options) != 3 {
+		t.Fatalf("unexpected mode field: %+v", m.ConfigSchema[4])
+	}
+	if m.ConfigSchema[4].Options[0] != pluginv2.PlaybackModeLabelRedirect ||
+		m.ConfigSchema[4].Options[1] != pluginv2.PlaybackModeLabelProxy ||
+		m.ConfigSchema[4].Options[2] != pluginv2.PlaybackModeLabelTranscoded {
+		t.Fatalf("unexpected mode options: %+v", m.ConfigSchema[4].Options)
+	}
+	hasExtscreen := false
+	for _, d := range m.Permissions.NetworkDomains {
+		if d == "api.extscreen.com" {
+			hasExtscreen = true
+			break
+		}
+	}
+	if !hasExtscreen {
+		t.Fatalf("expected api.extscreen.com in NetworkDomains: %+v", m.Permissions.NetworkDomains)
 	}
 }
 
@@ -442,7 +460,7 @@ func TestQRAuthLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	startResp, err := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{})
+	startResp, err := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{App: "web"})
 	if err != nil || startResp.SessionID != "qk-token-1" || !strings.HasPrefix(startResp.QRCodeImage, "data:image/png;base64,") {
 		t.Fatalf("QRAuthStart failed: %+v err=%v", startResp, err)
 	}
@@ -485,7 +503,7 @@ func TestQRAuthLifecycle(t *testing.T) {
 	mock.qrPolls = []*quarkQRPollResult{{State: pluginv2.QRAuthStateExpired, Message: "expired"}}
 	mock.qrPollIdx = 0
 	mock.mu.Unlock()
-	sExp, _ := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{})
+	sExp, _ := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{App: "web"})
 	if r, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: sExp.SessionID}); err != nil || r.State != pluginv2.QRAuthStateExpired {
 		t.Fatalf("expected expired, got %+v err=%v", r, err)
 	}
@@ -495,7 +513,7 @@ func TestQRAuthLifecycle(t *testing.T) {
 	mock.qrPolls = []*quarkQRPollResult{{State: pluginv2.QRAuthStateCanceled, Message: "canceled"}}
 	mock.qrPollIdx = 0
 	mock.mu.Unlock()
-	sCan, _ := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{})
+	sCan, _ := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{App: "web"})
 	if r, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: sCan.SessionID}); err != nil || r.State != pluginv2.QRAuthStateCanceled {
 		t.Fatalf("expected canceled, got %+v err=%v", r, err)
 	}
@@ -672,7 +690,7 @@ func TestUDSGRPCRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected initial Health: %+v err=%v", hl, err)
 	}
 
-	qrStart, err := cli.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{})
+	qrStart, err := cli.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{App: "web"})
 	if err != nil {
 		t.Fatalf("QRAuthStart failed: %v", err)
 	}
@@ -817,9 +835,10 @@ func TestIsAuthErrAndSanitizeErr(t *testing.T) {
 		t.Fatalf("isAuthErr should match errQuarkAuth")
 	}
 
-	rawErr := errors.New(`Get "https://drive-pc.quark.cn/1/clouddrive/file/sort?pdir_fid=0&st=secret_st": dial tcp 127.0.0.1:443: connection refused (__puus=my_puus_val)`)
+	rawErr := errors.New(`Get "https://drive-pc.quark.cn/1/clouddrive/file/sort?pdir_fid=0&st=secret_st&refresh_token=rt_secret&access_token=at_secret&query_token=qt_secret": dial tcp 127.0.0.1:443: connection refused (__puus=my_puus_val)`)
 	san := sanitizeErr(rawErr)
-	if strings.Contains(san, "pdir_fid=0") || strings.Contains(san, "secret_st") || strings.Contains(san, "my_puus_val") {
+	if strings.Contains(san, "pdir_fid=0") || strings.Contains(san, "secret_st") || strings.Contains(san, "my_puus_val") ||
+		strings.Contains(san, "rt_secret") || strings.Contains(san, "at_secret") || strings.Contains(san, "qt_secret") {
 		t.Fatalf("sanitizeErr leaked sensitive data: %q", san)
 	}
 	if !strings.Contains(san, "connection refused") {
@@ -898,5 +917,331 @@ func TestQuarkHTTP405WAFRemoteRefAndCooldown(t *testing.T) {
 	}
 	if _, err := pq.ResolveStream(ctx, pluginv2.ResolveStreamRequest{RemoteRef: "f1"}); status.Code(err) != codes.ResourceExhausted {
 		t.Fatalf("expected cooldown ResourceExhausted on ResolveStream, got %v", err)
+	}
+}
+
+func TestQuarkTVQRAuthAndDirectStream(t *testing.T) {
+	tvMock := newMockQuarkBackend()
+	tvMock.dirs["0"] = []quarkFile{
+		{FID: "tv-f1", Name: "4KMovie.mkv", Size: 8192, UpdatedAtMs: 1700000010000},
+	}
+	tvMock.downloadFn = func(_ context.Context, fid string) (*quarkDownloadInfo, error) {
+		return &quarkDownloadInfo{
+			URL:       "https://dl-tv.quark.cn/direct/" + fid + "?Expires=4102444800",
+			FileName:  "4KMovie.mkv",
+			Size:      8192,
+			UserAgent: defaultQuarkTVUA,
+			Direct:    true,
+		}, nil
+	}
+	tvMock.qrSession = &quarkQRSession{
+		Token:     "tv-qt-1",
+		DeviceID:  "dev-abc-123",
+		IsTV:      true,
+		QRContent: "data:image/png;base64,iVBORw0KGgo=",
+		QRImage:   "data:image/png;base64,iVBORw0KGgo=",
+	}
+	tvMock.qrPolls = []*quarkQRPollResult{
+		{State: pluginv2.QRAuthStateWaiting, Message: "等待扫码"},
+		{State: pluginv2.QRAuthStateConfirmed, Message: "登录成功", RefreshToken: "tv-rt-1", AccessToken: "tv-at-1", ExpiresIn: 3600, DeviceID: "dev-abc-123"},
+	}
+
+	cookieMock := newMockQuarkBackend()
+	p, _ := newTestQuarkPlugin(cookieMock)
+	var seenRT, seenDevID, seenAT string
+	p.tvBackendFactory = func(rt, devID, at string, _ time.Time) (quarkBackend, error) {
+		if rt != "" {
+			seenRT = rt
+			seenDevID = devID
+			seenAT = at
+		}
+		return tvMock, nil
+	}
+
+	ctx := context.Background()
+	if err := p.Configure(ctx, map[string]string{"mode": pluginv2.PlaybackModeLabelRedirect}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default QRAuthStart uses Quark TV flow.
+	startResp, err := p.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{})
+	if err != nil || startResp.SessionID != "tv-qt-1" || startResp.ExpiresInSec != 120 {
+		t.Fatalf("TV QRAuthStart failed: %+v err=%v", startResp, err)
+	}
+	if pWait, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: startResp.SessionID}); err != nil || pWait.State != pluginv2.QRAuthStateWaiting {
+		t.Fatalf("expected waiting, got %+v err=%v", pWait, err)
+	}
+	done, err := p.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: startResp.SessionID})
+	if err != nil || done.State != pluginv2.QRAuthStateConfirmed ||
+		done.ConfigUpdates["refresh_token"] != "tv-rt-1" ||
+		done.ConfigUpdates["device_id"] != "dev-abc-123" {
+		t.Fatalf("expected TV confirmed updates, got %+v err=%v", done, err)
+	}
+	if seenRT != "tv-rt-1" || seenDevID != "dev-abc-123" || seenAT != "tv-at-1" {
+		t.Fatalf("unexpected TV backend args: rt=%q dev=%q at=%q", seenRT, seenDevID, seenAT)
+	}
+
+	// TV direct playback (客户端直连 -> DeliveryModeRedirect, nil Headers).
+	rsDirect, err := p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{RemoteRef: "tv-f1"})
+	if err != nil || rsDirect.DeliveryMode != pluginv2.DeliveryModeRedirect ||
+		rsDirect.StreamKind != pluginv2.StreamKindOriginal ||
+		len(rsDirect.Headers) != 0 ||
+		!strings.Contains(rsDirect.URL, "dl-tv.quark.cn/direct/tv-f1") {
+		t.Fatalf("unexpected TV redirect ResolveStream: %+v err=%v", rsDirect, err)
+	}
+
+	// TV proxy playback via PreferredMode="服务端中转".
+	rsProxy, err := p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{
+		RemoteRef:     "tv-f1",
+		PreferredMode: pluginv2.PlaybackModeLabelProxy,
+	})
+	if err != nil || rsProxy.DeliveryMode != pluginv2.DeliveryModeProxy || rsProxy.Headers["User-Agent"] != defaultQuarkTVUA {
+		t.Fatalf("unexpected TV proxy ResolveStream: %+v err=%v", rsProxy, err)
+	}
+
+	// TV transcoded playback via PreferredMode="云端转码".
+	rsTrans, err := p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{
+		RemoteRef:     "tv-f1",
+		PreferredMode: pluginv2.PlaybackModeLabelTranscoded,
+	})
+	if err != nil || rsTrans.DeliveryMode != pluginv2.DeliveryModeProxy || rsTrans.StreamKind != pluginv2.StreamKindTranscoded {
+		t.Fatalf("unexpected TV transcoded ResolveStream: %+v err=%v", rsTrans, err)
+	}
+
+	// Cookie-only mode configured with "客户端直连" safely falls back to DeliveryModeProxy.
+	if err := p.Configure(ctx, map[string]string{
+		"cookie": "__pus=1; __puus=2",
+		"mode":   pluginv2.PlaybackModeLabelRedirect,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rsCookieFallback, err := p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{RemoteRef: "f-cookie"})
+	if err != nil || rsCookieFallback.DeliveryMode != pluginv2.DeliveryModeProxy || rsCookieFallback.Headers["Cookie"] == "" {
+		t.Fatalf("expected cookie-only mode to safely fall back to proxy, got %+v err=%v", rsCookieFallback, err)
+	}
+}
+
+func TestQuarkTVHTTPIntegration(t *testing.T) {
+	var (
+		pollStep    int
+		tokenCalls  int
+		fileCalls   int
+		tokenInvalid = true
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-pan-client-id") != defaultQuarkTVClientID ||
+			r.Header.Get("x-pan-tm") == "" ||
+			len(r.Header.Get("x-pan-token")) != 64 ||
+			len(r.URL.Query().Get("req_id")) != 32 {
+			t.Errorf("missing or invalid TV signature headers/query: headers=%v query=%v", r.Header, r.URL.Query())
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":      0,
+			"req_id":      "req-auth",
+			"qr_data":     "iVBORw0KGgoAAAANSUhEUg==",
+			"query_token": "qt-http-1",
+		})
+	})
+	mux.HandleFunc("/oauth/code", func(w http.ResponseWriter, r *http.Request) {
+		pollStep++
+		switch pollStep {
+		case 1:
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":     -1,
+				"errno":      11003,
+				"error_info": "用户未确认授权",
+			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 0,
+				"errno":  0,
+				"code":   "auth-code-99",
+			})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":     -1,
+				"errno":      11002,
+				"error_info": "授权码Code二维码过期",
+			})
+		}
+	})
+	mux.HandleFunc("/quarkdrive/token", func(w http.ResponseWriter, r *http.Request) {
+		tokenCalls++
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body["code"] == "auth-code-99" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    200,
+				"message": "OK",
+				"data": map[string]any{
+					"status":        0,
+					"errno":         0,
+					"access_token":  "at-1",
+					"refresh_token": "rt-1",
+					"expires_in":    7200,
+				},
+			})
+			return
+		}
+		if body["refresh_token"] == "rt-1" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    200,
+				"message": "OK",
+				"data": map[string]any{
+					"status":        0,
+					"errno":         0,
+					"access_token":  "at-refreshed",
+					"refresh_token": "rt-2",
+					"expires_in":    7200,
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code":    200,
+			"message": "OK",
+			"data": map[string]any{
+				"status":     -1,
+				"errno":      11004,
+				"error_info": "授权码Code无效",
+			},
+		})
+	})
+	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": 0, "errno": 0})
+	})
+	mux.HandleFunc("/file", func(w http.ResponseWriter, r *http.Request) {
+		fileCalls++
+		method := r.URL.Query().Get("method")
+		if method == "list" && tokenInvalid && r.URL.Query().Get("access_token") == "at-1" {
+			tokenInvalid = false
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":     -1,
+				"errno":      10001,
+				"error_info": "access token invalid",
+			})
+			return
+		}
+		switch method {
+		case "list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 0,
+				"errno":  0,
+				"data": map[string]any{
+					"total_count": 1,
+					"files": []map[string]any{
+						{"fid": "tv-fid-1", "filename": "Inception.mkv", "size": 4096, "isdir": 0, "updated_at": 1700000000},
+					},
+				},
+			})
+		case "download":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 0,
+				"errno":  0,
+				"data": map[string]any{
+					"fid":          "tv-fid-1",
+					"file_name":    "Inception.mkv",
+					"size":         4096,
+					"download_url": "https://cdn-tv.quark.cn/Inception.mkv?Expires=4102444800",
+				},
+			})
+		case "streaming":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 0,
+				"errno":  0,
+				"data": map[string]any{
+					"video_info": []map[string]any{
+						{"resolution": "high", "accessable": 1, "size": 1000, "format": "mp4", "url": "https://stream.quark.cn/high.mp4"},
+						{"resolution": "4k", "accessable": 1, "size": 2000, "format": "mp4", "url": "https://stream.quark.cn/4k.mp4"},
+					},
+				},
+			})
+		}
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	ctx := context.Background()
+	tvUnauth := &httpQuarkTVBackend{
+		httpCli:    ts.Client(),
+		apiBaseURL: ts.URL,
+		tokenURL:   ts.URL + "/quarkdrive/token",
+		clientID:   defaultQuarkTVClientID,
+		signKey:    defaultQuarkTVSignKey,
+		appVer:     defaultQuarkTVAppVer,
+		channel:    defaultQuarkTVChannel,
+		userAgent:  defaultQuarkTVUA,
+		nowFunc:    time.Now,
+	}
+
+	sess, err := tvUnauth.QRStart(ctx)
+	if err != nil || sess.Token != "qt-http-1" || !strings.HasPrefix(sess.QRImage, "data:image/png;base64,") {
+		t.Fatalf("HTTP TV QRStart failed: %+v err=%v", sess, err)
+	}
+	if p1, err := tvUnauth.QRPoll(ctx, sess); err != nil || p1.State != pluginv2.QRAuthStateWaiting {
+		t.Fatalf("expected waiting on 11003, got %+v err=%v", p1, err)
+	}
+	p2, err := tvUnauth.QRPoll(ctx, sess)
+	if err != nil || p2.State != pluginv2.QRAuthStateConfirmed || p2.RefreshToken != "rt-1" || p2.AccessToken != "at-1" {
+		t.Fatalf("expected confirmed on code, got %+v err=%v", p2, err)
+	}
+	if p3, err := tvUnauth.QRPoll(ctx, sess); err != nil || p3.State != pluginv2.QRAuthStateExpired {
+		t.Fatalf("expected expired on 11002, got %+v err=%v", p3, err)
+	}
+
+	tvAuthed := &httpQuarkTVBackend{
+		httpCli:      ts.Client(),
+		apiBaseURL:   ts.URL,
+		tokenURL:     ts.URL + "/quarkdrive/token",
+		clientID:     defaultQuarkTVClientID,
+		signKey:      defaultQuarkTVSignKey,
+		appVer:       defaultQuarkTVAppVer,
+		channel:      defaultQuarkTVChannel,
+		userAgent:    defaultQuarkTVUA,
+		nowFunc:      time.Now,
+		refreshToken: p2.RefreshToken,
+		deviceID:     p2.DeviceID,
+		accessToken:  p2.AccessToken,
+	}
+	files, err := tvAuthed.List(ctx, "0")
+	if err != nil || len(files) != 1 || files[0].Name != "Inception.mkv" || files[0].UpdatedAtMs != 1700000000000 {
+		t.Fatalf("HTTP TV List failed: %+v err=%v", files, err)
+	}
+	if tokenCalls != 2 || fileCalls != 2 {
+		t.Fatalf("expected automatic token refresh & retry, tokenCalls=%d fileCalls=%d", tokenCalls, fileCalls)
+	}
+
+	dl, err := tvAuthed.GetDownloadURL(ctx, "tv-fid-1")
+	if err != nil || !dl.Direct || !strings.Contains(dl.URL, "Inception.mkv") {
+		t.Fatalf("HTTP TV GetDownloadURL failed: %+v err=%v", dl, err)
+	}
+	play, err := tvAuthed.GetPlayStream(ctx, "tv-fid-1")
+	if err != nil || play.Resolution != "4k" || !strings.Contains(play.URL, "4k.mp4") {
+		t.Fatalf("HTTP TV GetPlayStream failed: %+v err=%v", play, err)
+	}
+
+	// Expired/invalid refresh_token returns errQuarkAuth.
+	tvBad := &httpQuarkTVBackend{
+		httpCli:      ts.Client(),
+		apiBaseURL:   ts.URL,
+		tokenURL:     ts.URL + "/quarkdrive/token",
+		clientID:     defaultQuarkTVClientID,
+		signKey:      defaultQuarkTVSignKey,
+		appVer:       defaultQuarkTVAppVer,
+		channel:      defaultQuarkTVChannel,
+		userAgent:    defaultQuarkTVUA,
+		nowFunc:      time.Now,
+		refreshToken: "bad-rt",
+	}
+	if err := tvBad.CheckAuth(ctx); !errors.Is(err, errQuarkAuth) {
+		t.Fatalf("expected errQuarkAuth for invalid refresh_token, got %v", err)
 	}
 }

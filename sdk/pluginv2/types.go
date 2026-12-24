@@ -21,6 +21,11 @@ const (
 	StreamKindOriginal   = "original"
 	StreamKindTranscoded = "transcoded"
 
+	// PlaybackModeLabel values for ConfigSchema select options.
+	PlaybackModeLabelRedirect   = "客户端直连"
+	PlaybackModeLabelProxy      = "服务端中转"
+	PlaybackModeLabelTranscoded = "云端转码"
+
 	// ChangeOp values for StoragePlugin.WatchChanges.
 	ChangeOpUpsert = "upsert"
 	ChangeOpDelete = "delete"

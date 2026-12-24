@@ -17,6 +17,8 @@
 - **交付与流模式**：
   - `DeliveryModeRedirect = "redirect"`、`DeliveryModeProxy = "proxy"`
   - `StreamKindOriginal = "original"`、`StreamKindTranscoded = "transcoded"`
+  - `PlaybackModeLabelRedirect = "客户端直连"`、`PlaybackModeLabelProxy = "服务端中转"`、`PlaybackModeLabelTranscoded = "云端转码"`（用于 `ConfigSchema` 下拉选项）
+  - `NormalizePlaybackMode(raw string, allowTranscoded bool, defaultMode string) string`：将中英文播放模式选项统一归一化为协议常量
 - **目录变更操作**：`ChangeOpUpsert = "upsert"`、`ChangeOpDelete = "delete"`
 - **传输任务状态**：
   - `TransferStateQueued = "queued"`

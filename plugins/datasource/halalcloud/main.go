@@ -66,7 +66,7 @@ func halalcloudManifest() pluginv2.Manifest {
 				Type:        "secret",
 				Required:    false,
 				AuthMethod:  "qrcode",
-				Description: "支持扫码登录，或粘贴 Refresh Token",
+				Description: "支持扫码登录，或粘贴刷新令牌",
 			},
 			{
 				Key:         "root_path",
@@ -89,9 +89,9 @@ func halalcloudManifest() pluginv2.Manifest {
 				Label:       "播放模式",
 				Type:        "select",
 				Required:    false,
-				Default:     pluginv2.DeliveryModeRedirect,
-				Options:     []string{pluginv2.DeliveryModeRedirect, pluginv2.DeliveryModeProxy},
-				Description: "redirect：客户端直连；proxy：服务端中转",
+				Default:     pluginv2.PlaybackModeLabelRedirect,
+				Options:     []string{pluginv2.PlaybackModeLabelRedirect, pluginv2.PlaybackModeLabelProxy},
+				Description: "默认客户端直连，网络受限时可改用服务端中转",
 			},
 			{
 				Key:         "app_id",
@@ -221,10 +221,7 @@ func (p *halalPlugin) Configure(_ context.Context, cfg map[string]string) error 
 	rootConfig := normalizeRemotePath(cfg["root_path"])
 	offlineConfig := normalizeRemotePath(cfg["offline_dir"])
 
-	mode := strings.ToLower(strings.TrimSpace(cfg["mode"]))
-	if mode != pluginv2.DeliveryModeProxy {
-		mode = pluginv2.DeliveryModeRedirect
-	}
+	mode := pluginv2.NormalizePlaybackMode(cfg["mode"], false, pluginv2.DeliveryModeRedirect)
 
 	var built halalBackend
 	if refreshToken != "" {
@@ -677,11 +674,8 @@ func (p *halalPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveStr
 	}
 
 	mode := defaultMode
-	switch strings.ToLower(strings.TrimSpace(req.PreferredMode)) {
-	case pluginv2.DeliveryModeProxy:
-		mode = pluginv2.DeliveryModeProxy
-	case pluginv2.DeliveryModeRedirect:
-		mode = pluginv2.DeliveryModeRedirect
+	if strings.TrimSpace(req.PreferredMode) != "" {
+		mode = pluginv2.NormalizePlaybackMode(req.PreferredMode, false, defaultMode)
 	}
 
 	nowUnix := p.now().Unix()

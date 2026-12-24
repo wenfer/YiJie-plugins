@@ -50,19 +50,33 @@ func quarkManifest() pluginv2.Manifest {
 		Version:         pluginVersion,
 		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "quark-plugin",
-		Description:     "挂载夸克网盘目录并播放，支持扫码登录、原画代理与云端转码",
+		Description:     "挂载夸克网盘目录并播放，支持 TV 直连、扫码登录与云端转码",
 		Capabilities: []string{
 			pluginv2.CapabilityStorage,
 			pluginv2.CapabilityQRAuth,
 		},
 		ConfigSchema: []pluginv2.ConfigField{
 			{
+				Key:         "refresh_token",
+				Label:       "刷新令牌",
+				Type:        "secret",
+				Required:    false,
+				AuthMethod:  "qrcode",
+				Description: "支持扫码登录获取 TV 直连令牌，或粘贴已有令牌",
+			},
+			{
+				Key:         "device_id",
+				Label:       "设备 ID",
+				Type:        "string",
+				Required:    false,
+				Description: "扫码登录后自动填充；手动填写令牌时可一并填入对应设备 ID",
+			},
+			{
 				Key:         "cookie",
 				Label:       "登录 Cookie",
 				Type:        "secret",
 				Required:    false,
-				AuthMethod:  "qrcode",
-				Description: "支持扫码登录，或粘贴浏览器中的完整 Cookie",
+				Description: "备用方式，粘贴浏览器完整 Cookie（仅支持服务端中转与云端转码）",
 			},
 			{
 				Key:         "root_path",
@@ -77,9 +91,9 @@ func quarkManifest() pluginv2.Manifest {
 				Label:       "播放模式",
 				Type:        "select",
 				Required:    false,
-				Default:     pluginv2.DeliveryModeProxy,
-				Options:     []string{pluginv2.DeliveryModeProxy, pluginv2.StreamKindTranscoded},
-				Description: "proxy：服务端代理播原画，大文件受限时自动切转码；transcoded：云端转码流",
+				Default:     pluginv2.PlaybackModeLabelRedirect,
+				Options:     []string{pluginv2.PlaybackModeLabelRedirect, pluginv2.PlaybackModeLabelProxy, pluginv2.PlaybackModeLabelTranscoded},
+				Description: "支持客户端直连、服务端中转或云端转码；仅配置 Cookie 时自动回退服务端中转",
 			},
 		},
 		Permissions: pluginv2.Permissions{
@@ -87,6 +101,7 @@ func quarkManifest() pluginv2.Manifest {
 				"quark.cn",
 				"*.quark.cn",
 				"*.uc.cn",
+				"api.extscreen.com",
 			},
 			ResourceLimits: &pluginv2.ResourceLimits{
 				MaxMemoryMB:  256,
@@ -123,29 +138,33 @@ type healthCacheState struct {
 }
 
 type quarkPlugin struct {
-	mu             sync.RWMutex
-	cookie         string
-	rootConfig     string
-	mode           string
-	backend        quarkBackend
-	qrBackend      quarkBackend
-	backendFactory func(cookie string) (quarkBackend, error)
-	nowFunc        func() time.Time
-	guard          *cloudguard.Guard
-	fidCache       map[string]fidCacheEntry
-	dirFIDs        map[string]string
-	listedDirs     map[string][]pluginv2.StorageEntry
-	listedAt       map[string]time.Time
-	watchCursors   map[string]watchCursorState
-	cursorSeq      uint64
-	qrSessions     map[string]qrSessionEntry
-	healthCache    healthCacheState
+	mu               sync.RWMutex
+	tvRefreshToken   string
+	tvDeviceID       string
+	cookie           string
+	rootConfig       string
+	mode             string
+	backend          quarkBackend
+	qrBackend        quarkBackend
+	tvQRBackend      quarkBackend
+	backendFactory   func(cookie string) (quarkBackend, error)
+	tvBackendFactory func(refreshToken, deviceID, accessToken string, accessExpiresAt time.Time) (quarkBackend, error)
+	nowFunc          func() time.Time
+	guard            *cloudguard.Guard
+	fidCache         map[string]fidCacheEntry
+	dirFIDs          map[string]string
+	listedDirs       map[string][]pluginv2.StorageEntry
+	listedAt         map[string]time.Time
+	watchCursors     map[string]watchCursorState
+	cursorSeq        uint64
+	qrSessions       map[string]qrSessionEntry
+	healthCache      healthCacheState
 }
 
 func newQuarkPlugin() *quarkPlugin {
 	p := &quarkPlugin{
 		rootConfig:   "/",
-		mode:         pluginv2.DeliveryModeProxy,
+		mode:         pluginv2.DeliveryModeRedirect,
 		nowFunc:      time.Now,
 		fidCache:     make(map[string]fidCacheEntry),
 		dirFIDs:      make(map[string]string),
@@ -163,6 +182,7 @@ func newQuarkPlugin() *quarkPlugin {
 		NowFunc:       p.now,
 	})
 	p.backendFactory = p.newDefaultBackend
+	p.tvBackendFactory = p.newDefaultTVBackend
 	return p
 }
 
@@ -178,6 +198,18 @@ func (p *quarkPlugin) newDefaultBackend(cookie string) (quarkBackend, error) {
 	}))
 }
 
+func (p *quarkPlugin) newDefaultTVBackend(refreshToken, deviceID, accessToken string, accessExpiresAt time.Time) (quarkBackend, error) {
+	if strings.TrimSpace(refreshToken) != "" {
+		return newHTTPQuarkTVBackendWithGuard(refreshToken, deviceID, accessToken, accessExpiresAt, p.guard)
+	}
+	return newHTTPQuarkTVBackendWithGuard("", deviceID, "", time.Time{}, cloudguard.New(cloudguard.Config{
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	}))
+}
+
 func (p *quarkPlugin) now() time.Time {
 	if p.nowFunc != nil {
 		return p.nowFunc()
@@ -186,16 +218,20 @@ func (p *quarkPlugin) now() time.Time {
 }
 
 func (p *quarkPlugin) Configure(_ context.Context, cfg map[string]string) error {
+	refreshToken := strings.TrimSpace(cfg["refresh_token"])
+	deviceID := strings.TrimSpace(cfg["device_id"])
 	cookie := normalizeQuarkCookie(cfg["cookie"])
 	rootConfig := normalizeDirConfig(cfg["root_path"], "/")
-
-	mode := strings.ToLower(strings.TrimSpace(cfg["mode"]))
-	if mode != pluginv2.StreamKindTranscoded {
-		mode = pluginv2.DeliveryModeProxy
-	}
+	mode := pluginv2.NormalizePlaybackMode(cfg["mode"], true, pluginv2.DeliveryModeRedirect)
 
 	var built quarkBackend
-	if cookie != "" {
+	if refreshToken != "" {
+		var err error
+		built, err = p.tvBackendFactory(refreshToken, deviceID, "", time.Time{})
+		if err != nil {
+			return status.Errorf(codes.InvalidArgument, "%v", err)
+		}
+	} else if cookie != "" {
 		var err error
 		built, err = p.backendFactory(cookie)
 		if err != nil {
@@ -204,7 +240,9 @@ func (p *quarkPlugin) Configure(_ context.Context, cfg map[string]string) error 
 	}
 
 	p.mu.Lock()
-	cookieChanged := cookie != p.cookie
+	authChanged := refreshToken != p.tvRefreshToken || deviceID != p.tvDeviceID || cookie != p.cookie
+	p.tvRefreshToken = refreshToken
+	p.tvDeviceID = deviceID
 	p.cookie = cookie
 	p.rootConfig = rootConfig
 	p.mode = mode
@@ -216,7 +254,7 @@ func (p *quarkPlugin) Configure(_ context.Context, cfg map[string]string) error 
 	p.watchCursors = make(map[string]watchCursorState)
 	p.healthCache = healthCacheState{}
 	p.mu.Unlock()
-	if cookieChanged {
+	if authChanged {
 		p.guard.Reset()
 	}
 	return nil
@@ -227,12 +265,11 @@ func (p *quarkPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, err
 	nowUnix := now.Unix()
 
 	p.mu.RLock()
-	cookie := p.cookie
 	backend := p.backend
 	cached := p.healthCache
 	p.mu.RUnlock()
 
-	if cookie == "" || backend == nil {
+	if backend == nil {
 		return &pluginv2.HealthResponse{
 			Healthy: true,
 			Message: "awaiting_auth",
@@ -327,8 +364,40 @@ func (p *quarkPlugin) getOrCreateQRBackend() (quarkBackend, error) {
 	return built, nil
 }
 
-func (p *quarkPlugin) QRAuthStart(ctx context.Context, _ pluginv2.QRAuthStartRequest) (*pluginv2.QRAuthStartResponse, error) {
-	backend, err := p.getOrCreateQRBackend()
+func (p *quarkPlugin) getOrCreateTVQRBackend() (quarkBackend, error) {
+	p.mu.RLock()
+	qb := p.tvQRBackend
+	p.mu.RUnlock()
+	if qb != nil {
+		return qb, nil
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tvQRBackend != nil {
+		return p.tvQRBackend, nil
+	}
+	built, err := p.tvBackendFactory("", "", "", time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	p.tvQRBackend = built
+	return built, nil
+}
+
+func (p *quarkPlugin) QRAuthStart(ctx context.Context, req pluginv2.QRAuthStartRequest) (*pluginv2.QRAuthStartResponse, error) {
+	app := strings.ToLower(strings.TrimSpace(req.App))
+	useCookieQR := app == "web" || app == "pc" || app == "cookie"
+
+	var (
+		backend quarkBackend
+		err     error
+	)
+	if useCookieQR {
+		backend, err = p.getOrCreateQRBackend()
+	} else {
+		backend, err = p.getOrCreateTVQRBackend()
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "初始化夸克扫码客户端失败: %v", sanitizeErr(err))
 	}
@@ -339,6 +408,9 @@ func (p *quarkPlugin) QRAuthStart(ctx context.Context, _ pluginv2.QRAuthStartReq
 	}
 	if sess == nil || strings.TrimSpace(sess.Token) == "" {
 		return nil, status.Error(codes.Internal, "获取夸克登录二维码失败: 会话为空")
+	}
+	if !useCookieQR {
+		sess.IsTV = true
 	}
 
 	now := p.now()
@@ -354,12 +426,18 @@ func (p *quarkPlugin) QRAuthStart(ctx context.Context, _ pluginv2.QRAuthStartReq
 	}
 	p.mu.Unlock()
 
+	expiresIn := int64(120)
+	msg := "请使用夸克 App 扫码登录"
+	if useCookieQR {
+		expiresIn = 300
+	}
+
 	return &pluginv2.QRAuthStartResponse{
 		SessionID:    sess.Token,
 		QRCodeData:   sess.QRContent,
 		QRCodeImage:  sess.QRImage,
-		ExpiresInSec: 300,
-		Message:      "请使用夸克 App 扫码登录",
+		ExpiresInSec: expiresIn,
+		Message:      msg,
 	}, nil
 }
 
@@ -382,7 +460,15 @@ func (p *quarkPlugin) QRAuthPoll(ctx context.Context, req pluginv2.QRAuthPollReq
 		}, nil
 	}
 
-	backend, err := p.getOrCreateQRBackend()
+	var (
+		backend quarkBackend
+		err     error
+	)
+	if entry.session.IsTV {
+		backend, err = p.getOrCreateTVQRBackend()
+	} else {
+		backend, err = p.getOrCreateQRBackend()
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "初始化夸克扫码客户端失败: %v", sanitizeErr(err))
 	}
@@ -400,6 +486,61 @@ func (p *quarkPlugin) QRAuthPoll(ctx context.Context, req pluginv2.QRAuthPollReq
 
 	switch pollRes.State {
 	case pluginv2.QRAuthStateConfirmed:
+		if entry.session.IsTV {
+			rt := strings.TrimSpace(pollRes.RefreshToken)
+			if rt == "" {
+				return nil, status.Error(codes.Internal, "夸克 TV 登录响应未包含有效 Refresh Token")
+			}
+			devID := strings.TrimSpace(pollRes.DeviceID)
+			if devID == "" {
+				devID = strings.TrimSpace(entry.session.DeviceID)
+			}
+			var accessExp time.Time
+			if pollRes.ExpiresIn > 0 {
+				remain := pollRes.ExpiresIn - 300
+				if remain < 60 {
+					remain = 60
+				}
+				accessExp = now.Add(time.Duration(remain) * time.Second)
+			}
+			authedBackend, err := p.tvBackendFactory(rt, devID, pollRes.AccessToken, accessExp)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "初始化夸克 TV 客户端失败: %v", sanitizeErr(err))
+			}
+
+			p.mu.Lock()
+			authChanged := rt != p.tvRefreshToken || devID != p.tvDeviceID
+			p.tvRefreshToken = rt
+			p.tvDeviceID = devID
+			p.backend = authedBackend
+			p.healthCache = healthCacheState{
+				message:   "ready",
+				expiresAt: now.Add(healthCheckTTL),
+			}
+			if authChanged {
+				p.fidCache = make(map[string]fidCacheEntry)
+				p.dirFIDs = make(map[string]string)
+				p.listedDirs = make(map[string][]pluginv2.StorageEntry)
+				p.listedAt = make(map[string]time.Time)
+				p.watchCursors = make(map[string]watchCursorState)
+			}
+			delete(p.qrSessions, sid)
+			p.mu.Unlock()
+			p.guard.Reset()
+
+			updates := map[string]string{
+				"refresh_token": rt,
+			}
+			if devID != "" {
+				updates["device_id"] = devID
+			}
+			return &pluginv2.QRAuthPollResponse{
+				State:         pluginv2.QRAuthStateConfirmed,
+				Message:       "登录成功",
+				ConfigUpdates: updates,
+			}, nil
+		}
+
 		cookieStr := normalizeQuarkCookie(pollRes.Cookie)
 		if cookieStr == "" {
 			return nil, status.Error(codes.Internal, "登录响应未包含有效 Cookie")
@@ -461,9 +602,13 @@ func (p *quarkPlugin) QRAuthPoll(ctx context.Context, req pluginv2.QRAuthPollReq
 		}, nil
 
 	default:
+		msg := strings.TrimSpace(pollRes.Message)
+		if msg == "" {
+			msg = "等待扫码"
+		}
 		return &pluginv2.QRAuthPollResponse{
 			State:   pluginv2.QRAuthStateWaiting,
-			Message: "等待扫码",
+			Message: msg,
 		}, nil
 	}
 }
@@ -720,8 +865,8 @@ func (p *quarkPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveStr
 	}
 
 	playMode := defaultMode
-	if strings.EqualFold(strings.TrimSpace(req.PreferredMode), pluginv2.StreamKindTranscoded) {
-		playMode = pluginv2.StreamKindTranscoded
+	if strings.TrimSpace(req.PreferredMode) != "" {
+		playMode = pluginv2.NormalizePlaybackMode(req.PreferredMode, true, defaultMode)
 	}
 
 	nowUnix := p.now().Unix()
@@ -740,7 +885,6 @@ func (p *quarkPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveStr
 		return nil, status.Error(codes.Unavailable, "夸克返回的播放直链为空")
 	}
 
-	headers := buildStreamHeaders(dl.Cookie, dl.Referer, dl.UserAgent)
 	expiresAt := parseQuarkURLExpiry(dl.URL, nowUnix)
 	if expiresAt <= nowUnix {
 		expiresAt = nowUnix + 600
@@ -751,11 +895,29 @@ func (p *quarkPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveStr
 		ct = strings.TrimSpace(dl.FormatType)
 	}
 
+	var (
+		deliveryMode string
+		headers      map[string]string
+	)
+	if dl.Direct {
+		if playMode == pluginv2.DeliveryModeProxy {
+			deliveryMode = pluginv2.DeliveryModeProxy
+			if ua := strings.TrimSpace(dl.UserAgent); ua != "" {
+				headers = map[string]string{"User-Agent": ua}
+			}
+		} else {
+			deliveryMode = pluginv2.DeliveryModeRedirect
+		}
+	} else {
+		deliveryMode = pluginv2.DeliveryModeProxy
+		headers = buildStreamHeaders(dl.Cookie, dl.Referer, dl.UserAgent)
+	}
+
 	return &pluginv2.ResolveStreamResponse{
 		URL:           strings.TrimSpace(dl.URL),
 		ExpiresAtUnix: expiresAt,
 		Headers:       headers,
-		DeliveryMode:  pluginv2.DeliveryModeProxy,
+		DeliveryMode:  deliveryMode,
 		StreamKind:    pluginv2.StreamKindOriginal,
 		SizeBytes:     dl.Size,
 		ContentType:   ct,
@@ -771,7 +933,12 @@ func (p *quarkPlugin) resolveTranscodedStream(ctx context.Context, backend quark
 		return nil, status.Error(codes.Unavailable, "夸克返回的转码流地址为空")
 	}
 
-	headers := buildStreamHeaders(play.Cookie, play.Referer, play.UserAgent)
+	var headers map[string]string
+	if strings.TrimSpace(play.Cookie) != "" || strings.TrimSpace(play.Referer) != "" {
+		headers = buildStreamHeaders(play.Cookie, play.Referer, play.UserAgent)
+	} else if ua := strings.TrimSpace(play.UserAgent); ua != "" {
+		headers = map[string]string{"User-Agent": ua}
+	}
 	expiresAt := parseQuarkURLExpiry(play.URL, nowUnix)
 	if expiresAt <= nowUnix {
 		expiresAt = nowUnix + 600
@@ -800,20 +967,17 @@ func (p *quarkPlugin) resolveTranscodedStream(ctx context.Context, backend quark
 func (p *quarkPlugin) authedSnapshot() (quarkBackend, string, string, error) {
 	p.mu.RLock()
 	backend := p.backend
-	cookie := p.cookie
 	rootConfig := p.rootConfig
 	mode := p.mode
 	p.mu.RUnlock()
 
-	if cookie == "" || backend == nil {
+	if backend == nil {
 		return nil, "", "", status.Error(codes.Unauthenticated, "尚未登录夸克网盘，请先扫码登录或配置 Cookie")
 	}
 	if rootConfig == "" {
 		rootConfig = "/"
 	}
-	if mode != pluginv2.StreamKindTranscoded {
-		mode = pluginv2.DeliveryModeProxy
-	}
+	mode = pluginv2.NormalizePlaybackMode(mode, true, pluginv2.DeliveryModeRedirect)
 	return backend, rootConfig, mode, nil
 }
 
@@ -1225,7 +1389,7 @@ func isNotFoundErr(err error) bool {
 }
 
 func sanitizeErr(err error) string {
-	return cloudguard.SanitizeError(err, "__puus", "__pus", "__kps", "service_ticket", "token", "st")
+	return cloudguard.SanitizeError(err, "__puus", "__pus", "__kps", "service_ticket", "refresh_token", "access_token", "query_token", "x-pan-token", "token", "code", "st")
 }
 
 func quarkFileToStorageEntry(dirPath string, f quarkFile) pluginv2.StorageEntry {

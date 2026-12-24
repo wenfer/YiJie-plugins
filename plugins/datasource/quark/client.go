@@ -65,6 +65,7 @@ type quarkDownloadInfo struct {
 	Cookie     string
 	UserAgent  string
 	Referer    string
+	Direct     bool
 }
 
 type quarkPlayInfo struct {
@@ -80,14 +81,20 @@ type quarkPlayInfo struct {
 type quarkQRSession struct {
 	Token     string
 	RequestID string
+	DeviceID  string
+	IsTV      bool
 	QRContent string
 	QRImage   string
 }
 
 type quarkQRPollResult struct {
-	State   string
-	Message string
-	Cookie  string
+	State        string
+	Message      string
+	Cookie       string
+	RefreshToken string
+	AccessToken  string
+	ExpiresIn    int
+	DeviceID     string
 }
 
 // quarkBackend isolates Quark API calls so unit tests can mock all network calls.

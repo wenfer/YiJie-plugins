@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
@@ -822,5 +824,79 @@ func TestIsAuthErrAndSanitizeErr(t *testing.T) {
 	}
 	if !strings.Contains(san, "connection refused") {
 		t.Fatalf("sanitizeErr stripped trailing error message: %q", san)
+	}
+}
+
+func TestQuarkHTTP405WAFRemoteRefAndCooldown(t *testing.T) {
+	mock := newMockQuarkBackend()
+	mock.dirs["fid-tv"] = []quarkFile{
+		{FID: "f1", Name: "Ep01.mkv", Size: 100},
+	}
+
+	p, now := newTestQuarkPlugin(mock)
+	ctx := context.Background()
+	if err := p.Configure(ctx, map[string]string{"cookie": "__pus=1; __puus=2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-empty RemoteRef must skip parent directory traversal even when Path is non-root.
+	ld, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/整理后/电视剧", RemoteRef: "fid-tv"})
+	if err != nil || len(ld.Entries) != 1 || mock.listCalls.Load() != 1 {
+		t.Fatalf("expected direct RemoteRef lookup with 1 List call, got len=%d calls=%d err=%v", len(ld.Entries), mock.listCalls.Load(), err)
+	}
+
+	// Fresh cache hit within 30s still issues ChangeCursor without hitting backend.
+	*now = now.Add(5 * time.Second)
+	ldCached, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/整理后/电视剧", RemoteRef: "fid-tv"})
+	if err != nil || ldCached.ChangeCursor == "" || mock.listCalls.Load() != 1 {
+		t.Fatalf("expected fresh cache hit with ChangeCursor, got calls=%d cursor=%q err=%v", mock.listCalls.Load(), ldCached.ChangeCursor, err)
+	}
+
+	// HTTP 405 WAF interception at transport layer must trigger cooldown and hide HTML.
+	wafHTML := `<!doctypehtml><html lang="zh-cn"><title>405</title><body><div id="block_message">您的访问被阻断</div></body></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_, _ = io.WriteString(w, wafHTML)
+	}))
+	defer srv.Close()
+
+	g := cloudguard.New(cloudguard.Config{
+		InitialCool: 3 * time.Minute,
+		MaxCool:     30 * time.Minute,
+		NowFunc:     func() time.Time { return *now },
+	})
+	httpCli := srv.Client()
+	httpCli.Transport = cloudguard.WrapTransport(httpCli.Transport, cloudguard.TransportOptions{
+		Guard:        g,
+		CheckHTMLWAF: true,
+	})
+	hb := &httpQuarkBackend{
+		httpCli:      httpCli,
+		guard:        g,
+		driveBaseURL: srv.URL,
+		panBaseURL:   srv.URL,
+		uopBaseURL:   srv.URL,
+		cookies:      newCookieStore("__pus=1; __puus=2"),
+	}
+	pq := newQuarkPlugin()
+	pq.nowFunc = func() time.Time { return *now }
+	pq.guard = g
+	pq.backendFactory = func(_ string) (quarkBackend, error) { return hb, nil }
+	if err := pq.Configure(ctx, map[string]string{"cookie": "__pus=1; __puus=2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = pq.ListDir(ctx, pluginv2.ListDirRequest{Path: "/", RemoteRef: "0"})
+	if status.Code(err) != codes.ResourceExhausted || strings.Contains(strings.ToLower(err.Error()), "doctype") {
+		t.Fatalf("expected clean ResourceExhausted on HTTP 405 WAF, got %v", err)
+	}
+
+	// During cooldown, subsequent ListDir and ResolveStream must fail fast with ResourceExhausted.
+	if _, err := pq.ListDir(ctx, pluginv2.ListDirRequest{Path: "/other", RemoteRef: "fid-x"}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected cooldown ResourceExhausted on ListDir, got %v", err)
+	}
+	if _, err := pq.ResolveStream(ctx, pluginv2.ResolveStreamRequest{RemoteRef: "f1"}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected cooldown ResourceExhausted on ResolveStream, got %v", err)
 	}
 }

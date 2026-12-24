@@ -18,6 +18,7 @@ import (
 
 	qrcode "github.com/skip2/go-qrcode"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
@@ -220,6 +221,7 @@ func (cs *cookieStore) merge(cookies []*http.Cookie) {
 
 type httpQuarkBackend struct {
 	httpCli        *http.Client
+	guard          *cloudguard.Guard
 	driveBaseURL   string
 	panBaseURL     string
 	uopBaseURL     string
@@ -233,8 +235,24 @@ type httpQuarkBackend struct {
 }
 
 func newHTTPQuarkBackend(cookie string) (quarkBackend, error) {
+	return newHTTPQuarkBackendWithGuard(cookie, cloudguard.New(cloudguard.Config{
+		MinInterval:   600 * time.Millisecond,
+		MaxJitter:     300 * time.Millisecond,
+		InitialCool:   3 * time.Minute,
+		MaxCool:       30 * time.Minute,
+		BackoffFactor: 2.0,
+	}))
+}
+
+func newHTTPQuarkBackendWithGuard(cookie string, g *cloudguard.Guard) (quarkBackend, error) {
+	httpCli := pluginv2.HTTPClientWithPermissions(quarkManifest().Permissions, 30*time.Second)
+	httpCli.Transport = cloudguard.WrapTransport(httpCli.Transport, cloudguard.TransportOptions{
+		Guard:        g,
+		CheckHTMLWAF: true,
+	})
 	return &httpQuarkBackend{
-		httpCli:        pluginv2.HTTPClientWithPermissions(quarkManifest().Permissions, 30*time.Second),
+		httpCli:        httpCli,
+		guard:          g,
 		driveBaseURL:   defaultDriveBaseURL,
 		panBaseURL:     defaultPanBaseURL,
 		uopBaseURL:     defaultUOPBaseURL,
@@ -247,7 +265,7 @@ func newHTTPQuarkBackend(cookie string) (quarkBackend, error) {
 }
 
 func (b *httpQuarkBackend) waitRateSlot(ctx context.Context) error {
-	if b.minReqInterval <= 0 {
+	if b.guard != nil || b.minReqInterval <= 0 {
 		return nil
 	}
 	b.rateMu.Lock()
@@ -370,7 +388,7 @@ type quarkAPIStatus struct {
 }
 
 func classifyHTTPAndQuarkCode(httpStatus, code int, msg string) error {
-	if httpStatus == http.StatusTooManyRequests || code == 23008 || code == 23012 {
+	if httpStatus == http.StatusTooManyRequests || httpStatus == http.StatusMethodNotAllowed || code == 23008 || code == 23012 {
 		return fmt.Errorf("%w: %s (http=%d code=%d)", errQuarkRateLimit, msg, httpStatus, code)
 	}
 	if httpStatus == http.StatusUnauthorized || code == 401 || code == 23002 || code == 23003 || code == 41001 || code == 41002 {

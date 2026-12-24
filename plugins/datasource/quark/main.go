@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,18 +18,27 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
 const (
-	pluginIDQuark    = "quark-storage"
-	healthCheckTTL   = 5 * time.Minute
-	degradedCheckTTL = 30 * time.Second
-	fidCacheTTL      = 5 * time.Minute
-	qrSessionTTL     = 10 * time.Minute
-	rateLimitCoolSec = int64(60)
-	maxWatchDepth    = 16
+	pluginIDQuark         = "quark-storage"
+	healthCheckTTL        = 5 * time.Minute
+	degradedCheckTTL      = 30 * time.Second
+	fidCacheTTL           = 30 * time.Minute
+	dirPageCacheTTL       = 10 * time.Minute
+	dirFreshCacheTTL      = 30 * time.Second
+	qrSessionTTL          = 10 * time.Minute
+	quarkMinReqInterval   = 600 * time.Millisecond
+	quarkMaxReqJitter     = 300 * time.Millisecond
+	rateLimitInitCool     = 3 * time.Minute
+	rateLimitMaxCool      = 30 * time.Minute
+	maxWatchDepth         = 16
+	maxWatchDirs          = 120
 )
+
+var errWatchTreeTooLarge = errors.New("watch tree exceeds max directory limit")
 
 // pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
 var pluginVersion = "dev"
@@ -115,38 +123,59 @@ type healthCacheState struct {
 }
 
 type quarkPlugin struct {
-	mu                 sync.RWMutex
-	cookie             string
-	rootConfig         string
-	mode               string
-	backend            quarkBackend
-	qrBackend          quarkBackend
-	backendFactory     func(cookie string) (quarkBackend, error)
-	nowFunc            func() time.Time
-	fidCache           map[string]fidCacheEntry
-	dirFIDs            map[string]string
-	listedDirs         map[string][]pluginv2.StorageEntry
-	listedAt           map[string]time.Time
-	watchCursors       map[string]watchCursorState
-	cursorSeq          uint64
-	qrSessions         map[string]qrSessionEntry
-	healthCache        healthCacheState
-	rateLimitResetUnix int64
+	mu             sync.RWMutex
+	cookie         string
+	rootConfig     string
+	mode           string
+	backend        quarkBackend
+	qrBackend      quarkBackend
+	backendFactory func(cookie string) (quarkBackend, error)
+	nowFunc        func() time.Time
+	guard          *cloudguard.Guard
+	fidCache       map[string]fidCacheEntry
+	dirFIDs        map[string]string
+	listedDirs     map[string][]pluginv2.StorageEntry
+	listedAt       map[string]time.Time
+	watchCursors   map[string]watchCursorState
+	cursorSeq      uint64
+	qrSessions     map[string]qrSessionEntry
+	healthCache    healthCacheState
 }
 
 func newQuarkPlugin() *quarkPlugin {
-	return &quarkPlugin{
-		rootConfig:     "/",
-		mode:           pluginv2.DeliveryModeProxy,
-		backendFactory: newHTTPQuarkBackend,
-		nowFunc:        time.Now,
-		fidCache:       make(map[string]fidCacheEntry),
-		dirFIDs:        make(map[string]string),
-		listedDirs:     make(map[string][]pluginv2.StorageEntry),
-		listedAt:       make(map[string]time.Time),
-		watchCursors:   make(map[string]watchCursorState),
-		qrSessions:     make(map[string]qrSessionEntry),
+	p := &quarkPlugin{
+		rootConfig:   "/",
+		mode:         pluginv2.DeliveryModeProxy,
+		nowFunc:      time.Now,
+		fidCache:     make(map[string]fidCacheEntry),
+		dirFIDs:      make(map[string]string),
+		listedDirs:   make(map[string][]pluginv2.StorageEntry),
+		listedAt:     make(map[string]time.Time),
+		watchCursors: make(map[string]watchCursorState),
+		qrSessions:   make(map[string]qrSessionEntry),
 	}
+	p.guard = cloudguard.New(cloudguard.Config{
+		MinInterval:   quarkMinReqInterval,
+		MaxJitter:     quarkMaxReqJitter,
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	})
+	p.backendFactory = p.newDefaultBackend
+	return p
+}
+
+func (p *quarkPlugin) newDefaultBackend(cookie string) (quarkBackend, error) {
+	if normalizeQuarkCookie(cookie) != "" {
+		return newHTTPQuarkBackendWithGuard(cookie, p.guard)
+	}
+	return newHTTPQuarkBackendWithGuard("", cloudguard.New(cloudguard.Config{
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	}))
 }
 
 func (p *quarkPlugin) now() time.Time {
@@ -186,10 +215,10 @@ func (p *quarkPlugin) Configure(_ context.Context, cfg map[string]string) error 
 	p.listedAt = make(map[string]time.Time)
 	p.watchCursors = make(map[string]watchCursorState)
 	p.healthCache = healthCacheState{}
-	if cookieChanged {
-		p.rateLimitResetUnix = 0
-	}
 	p.mu.Unlock()
+	if cookieChanged {
+		p.guard.Reset()
+	}
 	return nil
 }
 
@@ -200,7 +229,6 @@ func (p *quarkPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, err
 	p.mu.RLock()
 	cookie := p.cookie
 	backend := p.backend
-	resetUnix := p.rateLimitResetUnix
 	cached := p.healthCache
 	p.mu.RUnlock()
 
@@ -211,7 +239,7 @@ func (p *quarkPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, err
 		}, nil
 	}
 
-	if resetUnix > nowUnix {
+	if resetUnix := p.guard.ResetUnix(); resetUnix > nowUnix {
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -241,11 +269,7 @@ func (p *quarkPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, err
 	}
 
 	if isRateLimitErr(err) {
-		nextReset := nowUnix + rateLimitCoolSec
-		p.mu.Lock()
-		p.rateLimitResetUnix = nextReset
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
+		nextReset := p.recordRateLimit(err)
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -389,7 +413,6 @@ func (p *quarkPlugin) QRAuthPoll(ctx context.Context, req pluginv2.QRAuthPollReq
 		cookieChanged := cookieStr != p.cookie
 		p.cookie = cookieStr
 		p.backend = authedBackend
-		p.rateLimitResetUnix = 0
 		p.healthCache = healthCacheState{
 			message:   "ready",
 			expiresAt: now.Add(healthCheckTTL),
@@ -403,6 +426,7 @@ func (p *quarkPlugin) QRAuthPoll(ctx context.Context, req pluginv2.QRAuthPollReq
 		}
 		delete(p.qrSessions, sid)
 		p.mu.Unlock()
+		p.guard.Reset()
 
 		return &pluginv2.QRAuthPollResponse{
 			State:   pluginv2.QRAuthStateConfirmed,
@@ -469,29 +493,41 @@ func (p *quarkPlugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest) 
 	var entries []pluginv2.StorageEntry
 	var changeCursor string
 
+	ttl := dirFreshCacheTTL
 	if offset > 0 {
-		p.mu.RLock()
-		if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < fidCacheTTL {
-			if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
-				entries = cachedEntries
+		ttl = dirPageCacheTTL
+	}
+	p.mu.Lock()
+	if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < ttl {
+		if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
+			entries = cachedEntries
+			if offset == 0 {
+				changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 			}
 		}
-		p.mu.RUnlock()
 	}
+	p.mu.Unlock()
 
 	if entries == nil {
-		rootFID, rErr := p.resolveRootFID(ctx, backend, rootConfig)
-		if rErr != nil {
-			return nil, rErr
+		if err := p.checkCooldown(); err != nil {
+			return nil, err
 		}
 
 		relPath := relativeToRootPath(rootConfig, dirPath)
 		fid := strings.TrimSpace(req.RemoteRef)
-		if fid == "" || (strings.TrimSpace(req.Path) != "" && dirPath != "/") {
+		var rootFID string
+		var rErr error
+		if fid == "" {
+			rootFID, rErr = p.resolveRootFID(ctx, backend, rootConfig)
+			if rErr != nil {
+				return nil, rErr
+			}
 			fid, rErr = p.resolveDirFID(ctx, backend, rootFID, relPath)
 			if rErr != nil {
 				return nil, rErr
 			}
+		} else {
+			rootFID = p.cachedRootFID(rootConfig)
 		}
 
 		files, lErr := backend.List(ctx, fid)
@@ -508,15 +544,20 @@ func (p *quarkPlugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest) 
 		snapshotCopy := append([]pluginv2.StorageEntry(nil), entries...)
 		p.mu.Lock()
 		p.dirFIDs[dirPath] = fid
-		p.fidCache[fidCacheKey(rootFID, relPath)] = fidCacheEntry{fid: fid, expiresAt: now.Add(fidCacheTTL)}
+		if rootFID != "" {
+			p.fidCache[fidCacheKey(rootFID, relPath)] = fidCacheEntry{fid: fid, expiresAt: now.Add(fidCacheTTL)}
+		}
 		for _, entry := range entries {
 			if entry.IsDir && entry.RemoteRef != "" {
-				p.fidCache[fidCacheKey(rootFID, path.Join(relPath, entry.Name))] = fidCacheEntry{fid: entry.RemoteRef, expiresAt: now.Add(fidCacheTTL)}
+				if rootFID != "" {
+					p.fidCache[fidCacheKey(rootFID, path.Join(relPath, entry.Name))] = fidCacheEntry{fid: entry.RemoteRef, expiresAt: now.Add(fidCacheTTL)}
+				}
 				p.dirFIDs[path.Join(dirPath, entry.Name)] = entry.RemoteRef
 			}
 		}
 		p.listedDirs[dirPath] = snapshotCopy
 		p.listedAt[dirPath] = now
+		p.healthCache = healthCacheState{message: "ready", expiresAt: now.Add(healthCheckTTL)}
 		if offset == 0 {
 			changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 		}
@@ -584,9 +625,17 @@ func (p *quarkPlugin) WatchChanges(ctx context.Context, req pluginv2.WatchChange
 			HasMore:    hasMore,
 		}, nil
 	}
+	if p.countBaselineDirsLocked(rootPath) > maxWatchDirs {
+		p.mu.Unlock()
+		return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+	}
 	baseline := p.collectBaselineLocked(rootPath)
 	knownRootFID := p.dirFIDs[rootPath]
 	p.mu.Unlock()
+
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	rootFID, err := p.resolveRootFID(ctx, backend, rootConfig)
 	if err != nil {
@@ -601,6 +650,9 @@ func (p *quarkPlugin) WatchChanges(ctx context.Context, req pluginv2.WatchChange
 
 	currentDirs, currentFiles, currentFIDs, err := p.crawlTree(ctx, backend, rootPath, knownRootFID, maxWatchDepth)
 	if err != nil {
+		if errors.Is(err, errWatchTreeTooLarge) {
+			return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+		}
 		return nil, err
 	}
 
@@ -656,6 +708,9 @@ func (p *quarkPlugin) WatchChanges(ctx context.Context, req pluginv2.WatchChange
 func (p *quarkPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveStreamRequest) (*pluginv2.ResolveStreamResponse, error) {
 	backend, _, defaultMode, err := p.authedSnapshot()
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -832,6 +887,23 @@ func relativeToRootPath(rootConfig, dirPath string) string {
 	return normDir
 }
 
+func (p *quarkPlugin) cachedRootFID(rootConfig string) string {
+	if rootConfig == "" || rootConfig == "/" || rootConfig == "0" {
+		return "0"
+	}
+	if isQuarkFID(rootConfig) {
+		return rootConfig
+	}
+	now := p.now()
+	p.mu.RLock()
+	cached, ok := p.fidCache[fidCacheKey("0", normalizeRemotePath(rootConfig))]
+	p.mu.RUnlock()
+	if ok && now.Before(cached.expiresAt) && cached.fid != "" {
+		return cached.fid
+	}
+	return ""
+}
+
 func (p *quarkPlugin) resolveRootFID(ctx context.Context, backend quarkBackend, rootConfig string) (string, error) {
 	if rootConfig == "" || rootConfig == "/" || rootConfig == "0" {
 		return "0", nil
@@ -879,6 +951,9 @@ func (p *quarkPlugin) resolveDirFID(ctx context.Context, backend quarkBackend, r
 			continue
 		}
 
+		if err := p.checkCooldown(); err != nil {
+			return "", err
+		}
 		entries, err := backend.List(ctx, curFID)
 		if err != nil {
 			return "", p.classifyQuarkErr(fmt.Sprintf("定位目录 %q 失败", normPath), err)
@@ -935,6 +1010,9 @@ func (p *quarkPlugin) crawlTree(
 		if ctx.Err() != nil {
 			return nil, nil, nil, status.FromContextError(ctx.Err()).Err()
 		}
+		if err := p.checkCooldown(); err != nil {
+			return nil, nil, nil, err
+		}
 		cur := queue[0]
 		queue = queue[1:]
 
@@ -953,6 +1031,9 @@ func (p *quarkPlugin) crawlTree(
 					childPath := path.Join(cur.path, entry.Name)
 					if !visited[childPath] {
 						visited[childPath] = true
+						if len(visited) > maxWatchDirs {
+							return nil, nil, nil, errWatchTreeTooLarge
+						}
 						queue = append(queue, queueItem{
 							path:  childPath,
 							fid:   entry.RemoteRef,
@@ -970,6 +1051,16 @@ func (p *quarkPlugin) crawlTree(
 		dirs[cur.path] = dirEntries
 	}
 	return dirs, files, fids, nil
+}
+
+func (p *quarkPlugin) countBaselineDirsLocked(rootPath string) int {
+	count := 0
+	for dirPath := range p.listedDirs {
+		if pathWithinRoot(dirPath, rootPath) {
+			count++
+		}
+	}
+	return count
 }
 
 func (p *quarkPlugin) collectBaselineLocked(rootPath string) map[string]pluginv2.StorageEntry {
@@ -999,6 +1090,7 @@ func (p *quarkPlugin) replaceListedSubtreeLocked(
 	for dirPath := range p.listedDirs {
 		if pathWithinRoot(dirPath, rootPath) {
 			delete(p.listedDirs, dirPath)
+			delete(p.listedAt, dirPath)
 		}
 	}
 	for dirPath := range p.dirFIDs {
@@ -1046,6 +1138,34 @@ func (p *quarkPlugin) consumeWatchPendingLocked(rootPath string, changes []plugi
 	return changes, nextCursor, false
 }
 
+func (p *quarkPlugin) checkCooldown() error {
+	if err := p.guard.CheckCooldown(); err != nil {
+		var rlErr *cloudguard.RateLimitError
+		var resetUnix int64
+		if errors.As(err, &rlErr) {
+			resetUnix = rlErr.ResetUnix
+		}
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("夸克网盘", resetUnix, p.now()))
+	}
+	return nil
+}
+
+func (p *quarkPlugin) recordRateLimit(err error) int64 {
+	now := p.now()
+	var rlErr *cloudguard.RateLimitError
+	if errors.As(err, &rlErr) && rlErr.ResetUnix > now.Unix() {
+		p.mu.Lock()
+		p.healthCache = healthCacheState{}
+		p.mu.Unlock()
+		return rlErr.ResetUnix
+	}
+	resetUnix := p.guard.TripRateLimit(0)
+	p.mu.Lock()
+	p.healthCache = healthCacheState{}
+	p.mu.Unlock()
+	return resetUnix
+}
+
 func (p *quarkPlugin) classifyQuarkErr(prefix string, err error) error {
 	if err == nil {
 		return nil
@@ -1054,12 +1174,8 @@ func (p *quarkPlugin) classifyQuarkErr(prefix string, err error) error {
 		return err
 	}
 	if isRateLimitErr(err) {
-		now := p.now()
-		p.mu.Lock()
-		p.rateLimitResetUnix = now.Unix() + rateLimitCoolSec
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
-		return status.Error(codes.ResourceExhausted, "夸克网盘风控限流，请稍后重试")
+		resetUnix := p.recordRateLimit(err)
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("夸克网盘", resetUnix, p.now()))
 	}
 	if isAuthErr(err) {
 		now := p.now()
@@ -1090,13 +1206,7 @@ func isRateLimitErr(err error) bool {
 	if errors.Is(err, errQuarkRateLimit) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
-	for _, needle := range []string{"429", "too many", "rate limit", "限流", "风控", "频繁"} {
-		if strings.Contains(msg, needle) {
-			return true
-		}
-	}
-	return false
+	return cloudguard.IsRateLimitError(err)
 }
 
 func isAuthErr(err error) bool {
@@ -1114,18 +1224,8 @@ func isNotFoundErr(err error) bool {
 	return err != nil && errors.Is(err, errQuarkNotFound)
 }
 
-var (
-	urlQueryRe    = regexp.MustCompile(`(https?://[^\s"'<>?]+)\?[^\s"'<>]*`)
-	secretParamRe = regexp.MustCompile(`(?i)\b(__puus|__pus|__kps|service_ticket|token|st)=[^&\s;"'<>]+`)
-)
-
 func sanitizeErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := urlQueryRe.ReplaceAllString(err.Error(), `$1?[redacted]`)
-	msg = secretParamRe.ReplaceAllString(msg, `$1=[redacted]`)
-	return msg
+	return cloudguard.SanitizeError(err, "__puus", "__pus", "__kps", "service_ticket", "token", "st")
 }
 
 func quarkFileToStorageEntry(dirPath string, f quarkFile) pluginv2.StorageEntry {

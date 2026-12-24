@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
@@ -88,8 +89,23 @@ type httpPikPakBackend struct {
 }
 
 func newHTTPPikPakBackend(refreshToken, username, password string) (pikpakBackend, error) {
+	return newHTTPPikPakBackendWithGuard(refreshToken, username, password, cloudguard.New(cloudguard.Config{
+		MinInterval:   400 * time.Millisecond,
+		MaxJitter:     200 * time.Millisecond,
+		InitialCool:   3 * time.Minute,
+		MaxCool:       30 * time.Minute,
+		BackoffFactor: 2.0,
+	}))
+}
+
+func newHTTPPikPakBackendWithGuard(refreshToken, username, password string, g *cloudguard.Guard) (pikpakBackend, error) {
+	httpCli := pluginv2.HTTPClientWithPermissions(pikpakManifest().Permissions, 30*time.Second)
+	httpCli.Transport = cloudguard.WrapTransport(httpCli.Transport, cloudguard.TransportOptions{
+		Guard:        g,
+		CheckHTMLWAF: true,
+	})
 	return &httpPikPakBackend{
-		httpCli:      pluginv2.HTTPClientWithPermissions(pikpakManifest().Permissions, 30*time.Second),
+		httpCli:      httpCli,
 		authBaseURL:  defaultPikPakAuthBase,
 		driveBaseURL: defaultPikPakDriveBase,
 		clientID:     pikpakWebClientID,
@@ -160,7 +176,7 @@ func (b *httpPikPakBackend) ensureAccessToken(ctx context.Context, forceRefresh 
 	if err != nil {
 		return "", err
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusMethodNotAllowed {
 		return "", errPikPakRateLimit
 	}
 
@@ -244,7 +260,7 @@ func (b *httpPikPakBackend) doDrive(ctx context.Context, method, endpointPath st
 			return rErr
 		}
 
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusMethodNotAllowed {
 			return errPikPakRateLimit
 		}
 		if resp.StatusCode == http.StatusUnauthorized {

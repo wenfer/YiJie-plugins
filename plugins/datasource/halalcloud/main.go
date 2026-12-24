@@ -8,7 +8,6 @@ import (
 	"mime"
 	"os"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,21 +17,30 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/internal/dlutil"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
 const (
-	pluginIDHalal    = "halalcloud-storage"
-	healthCheckTTL   = 5 * time.Minute
-	degradedCheckTTL = 30 * time.Second
-	dirCacheTTL      = 5 * time.Minute
-	qrSessionTTL     = 10 * time.Minute
-	rateLimitCoolSec = int64(60)
-	maxWatchDepth    = 16
-	maxTransferDepth = 4
-	maxTransferFiles = 200
+	pluginIDHalal     = "halalcloud-storage"
+	healthCheckTTL    = 5 * time.Minute
+	degradedCheckTTL  = 30 * time.Second
+	dirCacheTTL       = 30 * time.Minute
+	dirPageCacheTTL   = 10 * time.Minute
+	dirFreshCacheTTL  = 30 * time.Second
+	qrSessionTTL      = 10 * time.Minute
+	halalMinInterval  = 400 * time.Millisecond
+	halalMaxJitter    = 200 * time.Millisecond
+	rateLimitInitCool = 3 * time.Minute
+	rateLimitMaxCool  = 30 * time.Minute
+	maxWatchDepth     = 16
+	maxWatchDirs      = 120
+	maxTransferDepth  = 4
+	maxTransferFiles  = 200
 )
+
+var errWatchTreeTooLarge = errors.New("watch tree exceeds max directory limit")
 
 // pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
 var pluginVersion = "dev"
@@ -142,40 +150,61 @@ type transferRecord struct {
 }
 
 type halalPlugin struct {
-	mu                 sync.RWMutex
-	refreshToken       string
-	appID              string
-	appSecret          string
-	rootConfig         string
-	offlineConfig      string
-	mode               string
-	backend            halalBackend
-	qrBackend          halalBackend
-	backendFactory     func(refreshToken, appID, appSecret string) (halalBackend, error)
-	nowFunc            func() time.Time
-	listedDirs         map[string][]pluginv2.StorageEntry
-	listedAt           map[string]time.Time
-	watchCursors       map[string]watchCursorState
-	cursorSeq          uint64
-	qrSessions         map[string]qrSessionEntry
-	transfers          map[string]*transferRecord
-	healthCache        healthCacheState
-	rateLimitResetUnix int64
+	mu             sync.RWMutex
+	refreshToken   string
+	appID          string
+	appSecret      string
+	rootConfig     string
+	offlineConfig  string
+	mode           string
+	backend        halalBackend
+	qrBackend      halalBackend
+	backendFactory func(refreshToken, appID, appSecret string) (halalBackend, error)
+	nowFunc        func() time.Time
+	guard          *cloudguard.Guard
+	listedDirs     map[string][]pluginv2.StorageEntry
+	listedAt       map[string]time.Time
+	watchCursors   map[string]watchCursorState
+	cursorSeq      uint64
+	qrSessions     map[string]qrSessionEntry
+	transfers      map[string]*transferRecord
+	healthCache    healthCacheState
 }
 
 func newHalalPlugin() *halalPlugin {
-	return &halalPlugin{
-		rootConfig:     "/",
-		offlineConfig:  "/",
-		mode:           pluginv2.DeliveryModeRedirect,
-		backendFactory: newHTTPHalalBackend,
-		nowFunc:        time.Now,
-		listedDirs:     make(map[string][]pluginv2.StorageEntry),
-		listedAt:       make(map[string]time.Time),
-		watchCursors:   make(map[string]watchCursorState),
-		qrSessions:     make(map[string]qrSessionEntry),
-		transfers:      make(map[string]*transferRecord),
+	p := &halalPlugin{
+		rootConfig:    "/",
+		offlineConfig: "/",
+		mode:          pluginv2.DeliveryModeRedirect,
+		nowFunc:       time.Now,
+		listedDirs:    make(map[string][]pluginv2.StorageEntry),
+		listedAt:      make(map[string]time.Time),
+		watchCursors:  make(map[string]watchCursorState),
+		qrSessions:    make(map[string]qrSessionEntry),
+		transfers:     make(map[string]*transferRecord),
 	}
+	p.guard = cloudguard.New(cloudguard.Config{
+		MinInterval:   halalMinInterval,
+		MaxJitter:     halalMaxJitter,
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	})
+	p.backendFactory = p.newDefaultBackend
+	return p
+}
+
+func (p *halalPlugin) newDefaultBackend(refreshToken, appID, appSecret string) (halalBackend, error) {
+	if strings.TrimSpace(refreshToken) != "" {
+		return newHTTPHalalBackendWithGuard(refreshToken, appID, appSecret, p.guard)
+	}
+	return newHTTPHalalBackendWithGuard("", appID, appSecret, cloudguard.New(cloudguard.Config{
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	}))
 }
 
 func (p *halalPlugin) now() time.Time {
@@ -217,13 +246,15 @@ func (p *halalPlugin) Configure(_ context.Context, cfg map[string]string) error 
 	p.backend = built
 	if authChanged {
 		p.qrBackend = nil
-		p.rateLimitResetUnix = 0
 	}
 	p.listedDirs = make(map[string][]pluginv2.StorageEntry)
 	p.listedAt = make(map[string]time.Time)
 	p.watchCursors = make(map[string]watchCursorState)
 	p.healthCache = healthCacheState{}
 	p.mu.Unlock()
+	if authChanged {
+		p.guard.Reset()
+	}
 	return nil
 }
 
@@ -234,14 +265,13 @@ func (p *halalPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, err
 	p.mu.RLock()
 	rt := p.refreshToken
 	backend := p.backend
-	resetUnix := p.rateLimitResetUnix
 	cached := p.healthCache
 	p.mu.RUnlock()
 
 	if rt == "" || backend == nil {
 		return &pluginv2.HealthResponse{Healthy: true, Message: "awaiting_auth"}, nil
 	}
-	if resetUnix > nowUnix {
+	if resetUnix := p.guard.ResetUnix(); resetUnix > nowUnix {
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -261,11 +291,7 @@ func (p *halalPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, err
 	}
 
 	if isRateLimitErr(err) {
-		nextReset := nowUnix + rateLimitCoolSec
-		p.mu.Lock()
-		p.rateLimitResetUnix = nextReset
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
+		nextReset := p.recordRateLimit(err)
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -392,7 +418,6 @@ func (p *halalPlugin) QRAuthPoll(ctx context.Context, req pluginv2.QRAuthPollReq
 		changed := rt != p.refreshToken
 		p.refreshToken = rt
 		p.backend = authedBackend
-		p.rateLimitResetUnix = 0
 		p.healthCache = healthCacheState{message: "ready", expiresAt: now.Add(healthCheckTTL)}
 		if changed {
 			p.listedDirs = make(map[string][]pluginv2.StorageEntry)
@@ -401,6 +426,7 @@ func (p *halalPlugin) QRAuthPoll(ctx context.Context, req pluginv2.QRAuthPollReq
 		}
 		delete(p.qrSessions, sid)
 		p.mu.Unlock()
+		p.guard.Reset()
 
 		return &pluginv2.QRAuthPollResponse{
 			State:   pluginv2.QRAuthStateConfirmed,
@@ -453,17 +479,25 @@ func (p *halalPlugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest) 
 	var entries []pluginv2.StorageEntry
 	var changeCursor string
 
+	ttl := dirFreshCacheTTL
 	if offset > 0 {
-		p.mu.RLock()
-		if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < dirCacheTTL {
-			if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
-				entries = cachedEntries
+		ttl = dirPageCacheTTL
+	}
+	p.mu.Lock()
+	if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < ttl {
+		if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
+			entries = cachedEntries
+			if offset == 0 {
+				changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 			}
 		}
-		p.mu.RUnlock()
 	}
+	p.mu.Unlock()
 
 	if entries == nil {
+		if err := p.checkCooldown(); err != nil {
+			return nil, err
+		}
 		files, lErr := backend.List(ctx, actualPath)
 		if lErr != nil {
 			return nil, p.classifyErr(fmt.Sprintf("列举目录 %q 失败", dirPath), lErr)
@@ -479,6 +513,7 @@ func (p *halalPlugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest) 
 		p.mu.Lock()
 		p.listedDirs[dirPath] = snapshotCopy
 		p.listedAt[dirPath] = now
+		p.healthCache = healthCacheState{message: "ready", expiresAt: now.Add(healthCheckTTL)}
 		if offset == 0 {
 			changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 		}
@@ -546,11 +581,22 @@ func (p *halalPlugin) WatchChanges(ctx context.Context, req pluginv2.WatchChange
 			HasMore:    hasMore,
 		}, nil
 	}
+	if p.countBaselineDirsLocked(rootPath) > maxWatchDirs {
+		p.mu.Unlock()
+		return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+	}
 	baseline := p.collectBaselineLocked(rootPath)
 	p.mu.Unlock()
 
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
+
 	currentDirs, currentFiles, err := p.crawlTree(ctx, backend, rootConfig, rootPath, maxWatchDepth)
 	if err != nil {
+		if errors.Is(err, errWatchTreeTooLarge) {
+			return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+		}
 		return nil, err
 	}
 
@@ -608,6 +654,9 @@ func (p *halalPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveStr
 	if err != nil {
 		return nil, err
 	}
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	ref := strings.TrimSpace(req.RemoteRef)
 	if ref == "" {
@@ -663,6 +712,9 @@ func (p *halalPlugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitTra
 	if err != nil {
 		return nil, err
 	}
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	token := strings.TrimSpace(req.ResourceToken)
 	if token == "" {
@@ -701,6 +753,9 @@ func (p *halalPlugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitTra
 func (p *halalPlugin) GetTransferStatus(ctx context.Context, req pluginv2.GetTransferStatusRequest) (*pluginv2.GetTransferStatusResponse, error) {
 	backend, _, offlineConfig, _, err := p.authedSnapshot()
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -803,6 +858,9 @@ func (p *halalPlugin) GetTransferStatus(ctx context.Context, req pluginv2.GetTra
 func (p *halalPlugin) CancelTransfer(ctx context.Context, req pluginv2.CancelTransferRequest) (*pluginv2.CancelTransferResponse, error) {
 	backend, _, _, _, err := p.authedSnapshot()
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -1009,6 +1067,9 @@ func (p *halalPlugin) crawlTree(
 		if ctx.Err() != nil {
 			return nil, nil, status.FromContextError(ctx.Err()).Err()
 		}
+		if err := p.checkCooldown(); err != nil {
+			return nil, nil, err
+		}
 		cur := queue[0]
 		queue = queue[1:]
 
@@ -1026,6 +1087,9 @@ func (p *halalPlugin) crawlTree(
 					childPath := path.Join(cur.path, entry.Name)
 					if !visited[childPath] {
 						visited[childPath] = true
+						if len(visited) > maxWatchDirs {
+							return nil, nil, errWatchTreeTooLarge
+						}
 						queue = append(queue, queueItem{path: childPath, depth: cur.depth + 1})
 					}
 				}
@@ -1039,6 +1103,16 @@ func (p *halalPlugin) crawlTree(
 		dirs[cur.path] = dirEntries
 	}
 	return dirs, files, nil
+}
+
+func (p *halalPlugin) countBaselineDirsLocked(rootPath string) int {
+	count := 0
+	for dirPath := range p.listedDirs {
+		if pathWithinRoot(dirPath, rootPath) {
+			count++
+		}
+	}
+	return count
 }
 
 func (p *halalPlugin) collectBaselineLocked(rootPath string) map[string]pluginv2.StorageEntry {
@@ -1061,6 +1135,7 @@ func (p *halalPlugin) replaceListedSubtreeLocked(rootPath string, currentDirs ma
 	for dirPath := range p.listedDirs {
 		if pathWithinRoot(dirPath, rootPath) {
 			delete(p.listedDirs, dirPath)
+			delete(p.listedAt, dirPath)
 		}
 	}
 	for dirPath, entries := range currentDirs {
@@ -1099,6 +1174,34 @@ func (p *halalPlugin) consumeWatchPendingLocked(rootPath string, changes []plugi
 	return changes, nextCursor, false
 }
 
+func (p *halalPlugin) checkCooldown() error {
+	if err := p.guard.CheckCooldown(); err != nil {
+		var rlErr *cloudguard.RateLimitError
+		var resetUnix int64
+		if errors.As(err, &rlErr) {
+			resetUnix = rlErr.ResetUnix
+		}
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("清真云", resetUnix, p.now()))
+	}
+	return nil
+}
+
+func (p *halalPlugin) recordRateLimit(err error) int64 {
+	now := p.now()
+	var rlErr *cloudguard.RateLimitError
+	if errors.As(err, &rlErr) && rlErr.ResetUnix > now.Unix() {
+		p.mu.Lock()
+		p.healthCache = healthCacheState{}
+		p.mu.Unlock()
+		return rlErr.ResetUnix
+	}
+	resetUnix := p.guard.TripRateLimit(0)
+	p.mu.Lock()
+	p.healthCache = healthCacheState{}
+	p.mu.Unlock()
+	return resetUnix
+}
+
 func (p *halalPlugin) classifyErr(prefix string, err error) error {
 	if err == nil {
 		return nil
@@ -1107,12 +1210,8 @@ func (p *halalPlugin) classifyErr(prefix string, err error) error {
 		return err
 	}
 	if isRateLimitErr(err) {
-		now := p.now()
-		p.mu.Lock()
-		p.rateLimitResetUnix = now.Unix() + rateLimitCoolSec
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
-		return status.Error(codes.ResourceExhausted, "清真云请求过于频繁，请稍后重试")
+		resetUnix := p.recordRateLimit(err)
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("清真云", resetUnix, p.now()))
 	}
 	if isAuthErr(err) {
 		now := p.now()
@@ -1128,25 +1227,21 @@ func (p *halalPlugin) classifyErr(prefix string, err error) error {
 }
 
 func isRateLimitErr(err error) bool {
-	return err != nil && errors.Is(err, errHalalRateLimit)
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errHalalRateLimit) {
+		return true
+	}
+	return cloudguard.IsRateLimitError(err)
 }
 
 func isAuthErr(err error) bool {
 	return err != nil && errors.Is(err, errHalalAuth)
 }
 
-var (
-	urlQueryRe    = regexp.MustCompile(`(https?://[^\s"'<>?]+)\?[^\s"'<>]*`)
-	secretParamRe = regexp.MustCompile(`(?i)\b(app_secret|refresh_token|access_token|token|sign)=[^&\s;"'<>]+`)
-)
-
 func sanitizeErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := urlQueryRe.ReplaceAllString(err.Error(), `$1?[redacted]`)
-	msg = secretParamRe.ReplaceAllString(msg, `$1=[redacted]`)
-	return msg
+	return cloudguard.SanitizeError(err, "app_secret", "refresh_token", "access_token", "token", "sign")
 }
 
 func halalFileToStorageEntry(dirPath string, f halalFile) pluginv2.StorageEntry {

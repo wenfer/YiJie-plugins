@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,20 +18,29 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/internal/dlutil"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
 const (
-	pluginIDGuangYa  = "guangya-storage"
-	healthCheckTTL   = 5 * time.Minute
-	degradedCheckTTL = 30 * time.Second
-	fidCacheTTL      = 5 * time.Minute
-	rateLimitCoolSec = int64(60)
-	maxWatchDepth    = 16
-	maxTransferDepth = 4
-	maxTransferFiles = 200
+	pluginIDGuangYa   = "guangya-storage"
+	healthCheckTTL    = 5 * time.Minute
+	degradedCheckTTL  = 30 * time.Second
+	fidCacheTTL       = 30 * time.Minute
+	dirPageCacheTTL   = 10 * time.Minute
+	dirFreshCacheTTL  = 30 * time.Second
+	guangyaMinIntvl   = 400 * time.Millisecond
+	guangyaMaxJitter  = 200 * time.Millisecond
+	rateLimitInitCool = 3 * time.Minute
+	rateLimitMaxCool  = 30 * time.Minute
+	maxWatchDepth     = 16
+	maxWatchDirs      = 120
+	maxTransferDepth  = 4
+	maxTransferFiles  = 200
 )
+
+var errWatchTreeTooLarge = errors.New("watch tree exceeds max directory limit")
 
 // pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
 var pluginVersion = "dev"
@@ -140,41 +148,54 @@ type transferRecord struct {
 }
 
 type guangyaPlugin struct {
-	mu                 sync.RWMutex
-	refreshToken       string
-	accessToken        string
-	clientID           string
-	rootConfig         string
-	offlineConfig      string
-	mode               string
-	backend            guangyaBackend
-	backendFactory     func(refreshToken, accessToken, clientID string) (guangyaBackend, error)
-	nowFunc            func() time.Time
-	fidCache           map[string]fidCacheEntry
-	dirFIDs            map[string]string
-	listedDirs         map[string][]pluginv2.StorageEntry
-	listedAt           map[string]time.Time
-	watchCursors       map[string]watchCursorState
-	cursorSeq          uint64
-	transfers          map[string]*transferRecord
-	healthCache        healthCacheState
-	rateLimitResetUnix int64
+	mu             sync.RWMutex
+	refreshToken   string
+	accessToken    string
+	clientID       string
+	rootConfig     string
+	offlineConfig  string
+	mode           string
+	backend        guangyaBackend
+	backendFactory func(refreshToken, accessToken, clientID string) (guangyaBackend, error)
+	nowFunc        func() time.Time
+	guard          *cloudguard.Guard
+	fidCache       map[string]fidCacheEntry
+	dirFIDs        map[string]string
+	listedDirs     map[string][]pluginv2.StorageEntry
+	listedAt       map[string]time.Time
+	watchCursors   map[string]watchCursorState
+	cursorSeq      uint64
+	transfers      map[string]*transferRecord
+	healthCache    healthCacheState
 }
 
 func newGuangYaPlugin() *guangyaPlugin {
-	return &guangyaPlugin{
-		rootConfig:     "/",
-		offlineConfig:  "/",
-		mode:           pluginv2.DeliveryModeRedirect,
-		backendFactory: newHTTPGuangYaBackend,
-		nowFunc:        time.Now,
-		fidCache:       make(map[string]fidCacheEntry),
-		dirFIDs:        make(map[string]string),
-		listedDirs:     make(map[string][]pluginv2.StorageEntry),
-		listedAt:       make(map[string]time.Time),
-		watchCursors:   make(map[string]watchCursorState),
-		transfers:      make(map[string]*transferRecord),
+	p := &guangyaPlugin{
+		rootConfig:    "/",
+		offlineConfig: "/",
+		mode:          pluginv2.DeliveryModeRedirect,
+		nowFunc:       time.Now,
+		fidCache:      make(map[string]fidCacheEntry),
+		dirFIDs:       make(map[string]string),
+		listedDirs:    make(map[string][]pluginv2.StorageEntry),
+		listedAt:      make(map[string]time.Time),
+		watchCursors:  make(map[string]watchCursorState),
+		transfers:     make(map[string]*transferRecord),
 	}
+	p.guard = cloudguard.New(cloudguard.Config{
+		MinInterval:   guangyaMinIntvl,
+		MaxJitter:     guangyaMaxJitter,
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	})
+	p.backendFactory = p.newDefaultBackend
+	return p
+}
+
+func (p *guangyaPlugin) newDefaultBackend(refreshToken, accessToken, clientID string) (guangyaBackend, error) {
+	return newHTTPGuangYaBackendWithGuard(refreshToken, accessToken, clientID, p.guard)
 }
 
 func (p *guangyaPlugin) now() time.Time {
@@ -220,10 +241,10 @@ func (p *guangyaPlugin) Configure(_ context.Context, cfg map[string]string) erro
 	p.listedAt = make(map[string]time.Time)
 	p.watchCursors = make(map[string]watchCursorState)
 	p.healthCache = healthCacheState{}
-	if authChanged {
-		p.rateLimitResetUnix = 0
-	}
 	p.mu.Unlock()
+	if authChanged {
+		p.guard.Reset()
+	}
 	return nil
 }
 
@@ -234,14 +255,13 @@ func (p *guangyaPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, e
 	p.mu.RLock()
 	hasCred := p.refreshToken != "" || p.accessToken != ""
 	backend := p.backend
-	resetUnix := p.rateLimitResetUnix
 	cached := p.healthCache
 	p.mu.RUnlock()
 
 	if !hasCred || backend == nil {
 		return &pluginv2.HealthResponse{Healthy: true, Message: "awaiting_auth"}, nil
 	}
-	if resetUnix > nowUnix {
+	if resetUnix := p.guard.ResetUnix(); resetUnix > nowUnix {
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -261,11 +281,7 @@ func (p *guangyaPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, e
 	}
 
 	if isRateLimitErr(err) {
-		nextReset := nowUnix + rateLimitCoolSec
-		p.mu.Lock()
-		p.rateLimitResetUnix = nextReset
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
+		nextReset := p.recordRateLimit(err)
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -310,29 +326,43 @@ func (p *guangyaPlugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest
 	var entries []pluginv2.StorageEntry
 	var changeCursor string
 
+	ttl := dirFreshCacheTTL
 	if offset > 0 {
-		p.mu.RLock()
-		if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < fidCacheTTL {
-			if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
-				entries = cachedEntries
+		ttl = dirPageCacheTTL
+	}
+	p.mu.Lock()
+	if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < ttl {
+		if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
+			entries = cachedEntries
+			if offset == 0 {
+				changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 			}
 		}
-		p.mu.RUnlock()
 	}
+	p.mu.Unlock()
 
 	if entries == nil {
-		rootFID, rErr := p.resolveRootFID(ctx, backend, rootConfig)
-		if rErr != nil {
-			return nil, rErr
+		if err := p.checkCooldown(); err != nil {
+			return nil, err
 		}
 
 		relPath := relativeToRootPath(rootConfig, dirPath)
 		fid := strings.TrimSpace(req.RemoteRef)
-		if fid == "" || (strings.TrimSpace(req.Path) != "" && dirPath != "/") {
+		var rootFID string
+		var hasRootFID bool
+		var rErr error
+		if fid == "" {
+			rootFID, rErr = p.resolveRootFID(ctx, backend, rootConfig)
+			if rErr != nil {
+				return nil, rErr
+			}
+			hasRootFID = true
 			fid, rErr = p.resolveDirFID(ctx, backend, rootFID, relPath)
 			if rErr != nil {
 				return nil, rErr
 			}
+		} else {
+			rootFID, hasRootFID = p.cachedRootFID(rootConfig)
 		}
 
 		files, lErr := backend.List(ctx, fid)
@@ -349,15 +379,20 @@ func (p *guangyaPlugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest
 		snapshotCopy := append([]pluginv2.StorageEntry(nil), entries...)
 		p.mu.Lock()
 		p.dirFIDs[dirPath] = fid
-		p.fidCache[fidCacheKey(rootFID, relPath)] = fidCacheEntry{fid: fid, expiresAt: now.Add(fidCacheTTL)}
+		if hasRootFID {
+			p.fidCache[fidCacheKey(rootFID, relPath)] = fidCacheEntry{fid: fid, expiresAt: now.Add(fidCacheTTL)}
+		}
 		for _, entry := range entries {
 			if entry.IsDir && entry.RemoteRef != "" {
-				p.fidCache[fidCacheKey(rootFID, path.Join(relPath, entry.Name))] = fidCacheEntry{fid: entry.RemoteRef, expiresAt: now.Add(fidCacheTTL)}
+				if hasRootFID {
+					p.fidCache[fidCacheKey(rootFID, path.Join(relPath, entry.Name))] = fidCacheEntry{fid: entry.RemoteRef, expiresAt: now.Add(fidCacheTTL)}
+				}
 				p.dirFIDs[path.Join(dirPath, entry.Name)] = entry.RemoteRef
 			}
 		}
 		p.listedDirs[dirPath] = snapshotCopy
 		p.listedAt[dirPath] = now
+		p.healthCache = healthCacheState{message: "ready", expiresAt: now.Add(healthCheckTTL)}
 		if offset == 0 {
 			changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 		}
@@ -425,9 +460,17 @@ func (p *guangyaPlugin) WatchChanges(ctx context.Context, req pluginv2.WatchChan
 			HasMore:    hasMore,
 		}, nil
 	}
+	if p.countBaselineDirsLocked(rootPath) > maxWatchDirs {
+		p.mu.Unlock()
+		return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+	}
 	baseline := p.collectBaselineLocked(rootPath)
 	knownRootFID, hasKnownFID := p.dirFIDs[rootPath]
 	p.mu.Unlock()
+
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	rootFID, err := p.resolveRootFID(ctx, backend, rootConfig)
 	if err != nil {
@@ -442,6 +485,9 @@ func (p *guangyaPlugin) WatchChanges(ctx context.Context, req pluginv2.WatchChan
 
 	currentDirs, currentFiles, currentFIDs, err := p.crawlTree(ctx, backend, rootPath, knownRootFID, maxWatchDepth)
 	if err != nil {
+		if errors.Is(err, errWatchTreeTooLarge) {
+			return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+		}
 		return nil, err
 	}
 
@@ -499,6 +545,9 @@ func (p *guangyaPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveS
 	if err != nil {
 		return nil, err
 	}
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	fileID := strings.TrimSpace(strings.TrimLeft(req.RemoteRef, "/"))
 	if fileID == "" {
@@ -539,6 +588,9 @@ func (p *guangyaPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveS
 func (p *guangyaPlugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitTransferRequest) (*pluginv2.SubmitTransferResponse, error) {
 	backend, _, offlineConfig, _, err := p.authedSnapshot()
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -582,6 +634,9 @@ func (p *guangyaPlugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitT
 func (p *guangyaPlugin) GetTransferStatus(ctx context.Context, req pluginv2.GetTransferStatusRequest) (*pluginv2.GetTransferStatusResponse, error) {
 	backend, _, _, _, err := p.authedSnapshot()
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -687,6 +742,9 @@ func (p *guangyaPlugin) GetTransferStatus(ctx context.Context, req pluginv2.GetT
 func (p *guangyaPlugin) CancelTransfer(ctx context.Context, req pluginv2.CancelTransferRequest) (*pluginv2.CancelTransferResponse, error) {
 	backend, _, _, _, err := p.authedSnapshot()
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -871,6 +929,23 @@ func relativeToRootPath(rootConfig, dirPath string) string {
 	return normDir
 }
 
+func (p *guangyaPlugin) cachedRootFID(rootConfig string) (string, bool) {
+	if rootConfig == "" || rootConfig == "/" {
+		return "", true
+	}
+	if isNumericID(rootConfig) {
+		return rootConfig, true
+	}
+	now := p.now()
+	p.mu.RLock()
+	cached, ok := p.fidCache[fidCacheKey("", normalizeRemotePath(rootConfig))]
+	p.mu.RUnlock()
+	if ok && now.Before(cached.expiresAt) {
+		return cached.fid, true
+	}
+	return "", false
+}
+
 func (p *guangyaPlugin) resolveRootFID(ctx context.Context, backend guangyaBackend, rootConfig string) (string, error) {
 	if rootConfig == "" || rootConfig == "/" {
 		return "", nil
@@ -915,6 +990,9 @@ func (p *guangyaPlugin) resolveDirFID(ctx context.Context, backend guangyaBacken
 			continue
 		}
 
+		if err := p.checkCooldown(); err != nil {
+			return "", err
+		}
 		entries, err := backend.List(ctx, curFID)
 		if err != nil {
 			return "", p.classifyErr(fmt.Sprintf("定位目录 %q 失败", normPath), err)
@@ -969,6 +1047,9 @@ func (p *guangyaPlugin) crawlTree(
 		if ctx.Err() != nil {
 			return nil, nil, nil, status.FromContextError(ctx.Err()).Err()
 		}
+		if err := p.checkCooldown(); err != nil {
+			return nil, nil, nil, err
+		}
 		cur := queue[0]
 		queue = queue[1:]
 
@@ -987,6 +1068,9 @@ func (p *guangyaPlugin) crawlTree(
 					childPath := path.Join(cur.path, entry.Name)
 					if !visited[childPath] {
 						visited[childPath] = true
+						if len(visited) > maxWatchDirs {
+							return nil, nil, nil, errWatchTreeTooLarge
+						}
 						queue = append(queue, queueItem{
 							path:  childPath,
 							fid:   entry.RemoteRef,
@@ -1004,6 +1088,16 @@ func (p *guangyaPlugin) crawlTree(
 		dirs[cur.path] = dirEntries
 	}
 	return dirs, files, fids, nil
+}
+
+func (p *guangyaPlugin) countBaselineDirsLocked(rootPath string) int {
+	count := 0
+	for dirPath := range p.listedDirs {
+		if pathWithinRoot(dirPath, rootPath) {
+			count++
+		}
+	}
+	return count
 }
 
 func (p *guangyaPlugin) collectBaselineLocked(rootPath string) map[string]pluginv2.StorageEntry {
@@ -1033,6 +1127,7 @@ func (p *guangyaPlugin) replaceListedSubtreeLocked(
 	for dirPath := range p.listedDirs {
 		if pathWithinRoot(dirPath, rootPath) {
 			delete(p.listedDirs, dirPath)
+			delete(p.listedAt, dirPath)
 		}
 	}
 	for dirPath := range p.dirFIDs {
@@ -1080,6 +1175,34 @@ func (p *guangyaPlugin) consumeWatchPendingLocked(rootPath string, changes []plu
 	return changes, nextCursor, false
 }
 
+func (p *guangyaPlugin) checkCooldown() error {
+	if err := p.guard.CheckCooldown(); err != nil {
+		var rlErr *cloudguard.RateLimitError
+		var resetUnix int64
+		if errors.As(err, &rlErr) {
+			resetUnix = rlErr.ResetUnix
+		}
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("光鸭云盘", resetUnix, p.now()))
+	}
+	return nil
+}
+
+func (p *guangyaPlugin) recordRateLimit(err error) int64 {
+	now := p.now()
+	var rlErr *cloudguard.RateLimitError
+	if errors.As(err, &rlErr) && rlErr.ResetUnix > now.Unix() {
+		p.mu.Lock()
+		p.healthCache = healthCacheState{}
+		p.mu.Unlock()
+		return rlErr.ResetUnix
+	}
+	resetUnix := p.guard.TripRateLimit(0)
+	p.mu.Lock()
+	p.healthCache = healthCacheState{}
+	p.mu.Unlock()
+	return resetUnix
+}
+
 func (p *guangyaPlugin) classifyErr(prefix string, err error) error {
 	if err == nil {
 		return nil
@@ -1088,12 +1211,8 @@ func (p *guangyaPlugin) classifyErr(prefix string, err error) error {
 		return err
 	}
 	if isRateLimitErr(err) {
-		now := p.now()
-		p.mu.Lock()
-		p.rateLimitResetUnix = now.Unix() + rateLimitCoolSec
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
-		return status.Error(codes.ResourceExhausted, "光鸭云盘请求过于频繁，请稍后重试")
+		resetUnix := p.recordRateLimit(err)
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("光鸭云盘", resetUnix, p.now()))
 	}
 	if isAuthErr(err) {
 		now := p.now()
@@ -1115,26 +1234,15 @@ func isRateLimitErr(err error) bool {
 	if errors.Is(err, errGuangYaRateLimit) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "429") || strings.Contains(msg, "too many")
+	return cloudguard.IsRateLimitError(err)
 }
 
 func isAuthErr(err error) bool {
 	return err != nil && errors.Is(err, errGuangYaAuth)
 }
 
-var (
-	urlQueryRe    = regexp.MustCompile(`(https?://[^\s"'<>?]+)\?[^\s"'<>]*`)
-	secretParamRe = regexp.MustCompile(`(?i)\b(refresh_token|access_token|token|sign)=[^&\s;"'<>]+`)
-)
-
 func sanitizeErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := urlQueryRe.ReplaceAllString(err.Error(), `$1?[redacted]`)
-	msg = secretParamRe.ReplaceAllString(msg, `$1=[redacted]`)
-	return msg
+	return cloudguard.SanitizeError(err, "refresh_token", "access_token", "token", "sign")
 }
 
 func guangyaFileToStorageEntry(dirPath string, f guangyaFile) pluginv2.StorageEntry {

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
@@ -78,12 +79,27 @@ type httpGuangYaBackend struct {
 }
 
 func newHTTPGuangYaBackend(refreshToken, accessToken, clientID string) (guangyaBackend, error) {
+	return newHTTPGuangYaBackendWithGuard(refreshToken, accessToken, clientID, cloudguard.New(cloudguard.Config{
+		MinInterval:   400 * time.Millisecond,
+		MaxJitter:     200 * time.Millisecond,
+		InitialCool:   3 * time.Minute,
+		MaxCool:       30 * time.Minute,
+		BackoffFactor: 2.0,
+	}))
+}
+
+func newHTTPGuangYaBackendWithGuard(refreshToken, accessToken, clientID string, g *cloudguard.Guard) (guangyaBackend, error) {
 	cid := strings.TrimSpace(clientID)
 	if cid == "" {
 		cid = defaultGuangYaClientID
 	}
+	httpCli := pluginv2.HTTPClientWithPermissions(guangyaManifest().Permissions, 30*time.Second)
+	httpCli.Transport = cloudguard.WrapTransport(httpCli.Transport, cloudguard.TransportOptions{
+		Guard:        g,
+		CheckHTMLWAF: true,
+	})
 	return &httpGuangYaBackend{
-		httpCli:        pluginv2.HTTPClientWithPermissions(guangyaManifest().Permissions, 30*time.Second),
+		httpCli:        httpCli,
 		accountBaseURL: defaultGuangYaAccountBase,
 		apiBaseURL:     defaultGuangYaAPIBase,
 		clientID:       cid,
@@ -160,7 +176,7 @@ func (b *httpGuangYaBackend) ensureAccessToken(ctx context.Context, forceRefresh
 	if err != nil {
 		return "", err
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusMethodNotAllowed {
 		return "", errGuangYaRateLimit
 	}
 
@@ -223,7 +239,7 @@ func (b *httpGuangYaBackend) CheckAuth(ctx context.Context) error {
 		if rErr != nil {
 			return rErr
 		}
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusMethodNotAllowed {
 			return errGuangYaRateLimit
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
@@ -280,7 +296,7 @@ func (b *httpGuangYaBackend) postAPI(ctx context.Context, endpointPath string, r
 			return rErr
 		}
 
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusMethodNotAllowed {
 			return errGuangYaRateLimit
 		}
 		if resp.StatusCode == http.StatusUnauthorized {

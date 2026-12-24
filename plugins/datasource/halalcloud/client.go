@@ -17,6 +17,7 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 	"google.golang.org/protobuf/encoding/protowire"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/internal/grpcweb"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
@@ -111,6 +112,16 @@ type httpHalalBackend struct {
 }
 
 func newHTTPHalalBackend(refreshToken, appID, appSecret string) (halalBackend, error) {
+	return newHTTPHalalBackendWithGuard(refreshToken, appID, appSecret, cloudguard.New(cloudguard.Config{
+		MinInterval:   400 * time.Millisecond,
+		MaxJitter:     200 * time.Millisecond,
+		InitialCool:   3 * time.Minute,
+		MaxCool:       30 * time.Minute,
+		BackoffFactor: 2.0,
+	}))
+}
+
+func newHTTPHalalBackendWithGuard(refreshToken, appID, appSecret string, g *cloudguard.Guard) (halalBackend, error) {
 	id := strings.TrimSpace(appID)
 	if id == "" {
 		id = defaultHalalAppID
@@ -119,8 +130,13 @@ func newHTTPHalalBackend(refreshToken, appID, appSecret string) (halalBackend, e
 	if sec == "" {
 		sec = defaultHalalAppSecret
 	}
+	httpCli := pluginv2.HTTPClientWithPermissions(halalcloudManifest().Permissions, 30*time.Second)
+	httpCli.Transport = cloudguard.WrapTransport(httpCli.Transport, cloudguard.TransportOptions{
+		Guard:        g,
+		CheckHTMLWAF: true,
+	})
 	return &httpHalalBackend{
-		httpCli:      pluginv2.HTTPClientWithPermissions(halalcloudManifest().Permissions, 30*time.Second),
+		httpCli:      httpCli,
 		baseURL:      defaultHalalBaseURL,
 		appID:        id,
 		appVersion:   defaultHalalAppVersion,

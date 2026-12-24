@@ -22,21 +22,30 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
 const (
-	pluginIDPan115   = "pan115-storage"
-	defaultUA        = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 115Browser/27.0.5.7"
-	healthCheckTTL   = 5 * time.Minute
-	degradedCheckTTL = 30 * time.Second
-	cidCacheTTL      = 5 * time.Minute
-	qrSessionTTL     = 10 * time.Minute
-	rateLimitCoolSec = int64(60)
-	maxWatchDepth    = 16
-	maxTransferDepth = 4
-	maxTransferFiles = 200
+	pluginIDPan115       = "pan115-storage"
+	defaultUA            = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 115Browser/27.0.5.7"
+	healthCheckTTL       = 5 * time.Minute
+	degradedCheckTTL     = 30 * time.Second
+	cidCacheTTL          = 30 * time.Minute
+	dirPageCacheTTL      = 10 * time.Minute
+	dirFreshCacheTTL     = 30 * time.Second
+	qrSessionTTL         = 10 * time.Minute
+	pan115MinReqInterval = 1200 * time.Millisecond
+	pan115MaxReqJitter   = 600 * time.Millisecond
+	rateLimitInitCool    = 5 * time.Minute
+	rateLimitMaxCool     = 60 * time.Minute
+	maxWatchDepth        = 16
+	maxWatchDirs         = 120
+	maxTransferDepth     = 4
+	maxTransferFiles     = 200
 )
+
+var errWatchTreeTooLarge = errors.New("watch tree exceeds max directory limit")
 
 // pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
 var pluginVersion = "dev"
@@ -114,6 +123,7 @@ func pan115Manifest() pluginv2.Manifest {
 // pan115Backend isolates 115driver operations so unit tests can mock all network calls.
 type pan115Backend interface {
 	CookieCheck() error
+	ProbeDir() error
 	DirName2CID(dir string) (string, error)
 	List(cid string) ([]driver.File, error)
 	GetFile(fileID string) (*driver.File, error)
@@ -127,11 +137,32 @@ type pan115Backend interface {
 }
 
 type driverBackend struct {
-	cli *driver.Pan115Client
+	cli    *driver.Pan115Client
+	guard  *cloudguard.Guard
+	callMu sync.Mutex
 }
 
 func newDriverBackend(cookie, ua string) (pan115Backend, error) {
+	return newDriverBackendWithGuard(cookie, ua, cloudguard.New(cloudguard.Config{
+		MinInterval:   pan115MinReqInterval,
+		MaxJitter:     pan115MaxReqJitter,
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+	}))
+}
+
+func newDriverBackendWithGuard(cookie, ua string, g *cloudguard.Guard) (pan115Backend, error) {
 	httpCli := pluginv2.HTTPClientWithPermissions(pan115Manifest().Permissions, 30*time.Second)
+	httpCli.Transport = cloudguard.WrapTransport(httpCli.Transport, cloudguard.TransportOptions{
+		Guard: g,
+		DefaultHeaders: map[string]string{
+			"Referer": "https://115.com/",
+			"Accept":  "application/json, text/plain, */*",
+		},
+		HeaderHosts:  []string{"115.com", ".115.com"},
+		CheckHTMLWAF: true,
+	})
 	cli := driver.New()
 	cli.SetHttpClient(httpCli)
 	if strings.TrimSpace(ua) == "" {
@@ -152,14 +183,44 @@ func newDriverBackend(cookie, ua string) (pan115Backend, error) {
 			}
 		}
 	}
-	return &driverBackend{cli: cli}, nil
+	return &driverBackend{cli: cli, guard: g}, nil
 }
 
 func (d *driverBackend) CookieCheck() error {
-	return d.cli.CookieCheck()
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
+	if err := d.guard.CheckCooldown(); err != nil {
+		return err
+	}
+	err := d.cli.CookieCheck()
+	if err != nil {
+		if rlErr := d.guard.CheckCooldown(); rlErr != nil {
+			return rlErr
+		}
+		return err
+	}
+	return nil
+}
+
+func (d *driverBackend) ProbeDir() error {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
+	if err := d.guard.CheckCooldown(); err != nil {
+		return err
+	}
+	_, err := d.cli.ListPage("0", 0, 1)
+	if err != nil {
+		if rlErr := d.guard.CheckCooldown(); rlErr != nil {
+			return rlErr
+		}
+		return err
+	}
+	return nil
 }
 
 func (d *driverBackend) DirName2CID(dir string) (string, error) {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	resp, err := d.cli.DirName2CID(dir)
 	if err != nil {
 		return "", err
@@ -168,6 +229,8 @@ func (d *driverBackend) DirName2CID(dir string) (string, error) {
 }
 
 func (d *driverBackend) List(cid string) ([]driver.File, error) {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	files, err := d.cli.ListWithLimit(cid, driver.MaxDirPageLimit)
 	if err != nil {
 		return nil, err
@@ -179,34 +242,50 @@ func (d *driverBackend) List(cid string) ([]driver.File, error) {
 }
 
 func (d *driverBackend) GetFile(fileID string) (*driver.File, error) {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	return d.cli.GetFile(fileID)
 }
 
 func (d *driverBackend) DownloadWithUA(pickCode, ua string) (*driver.DownloadInfo, error) {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	return d.cli.DownloadWithUA(pickCode, ua)
 }
 
 func (d *driverBackend) AddOfflineTaskURIs(uris []string, saveDirID string) ([]string, error) {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	return d.cli.AddOfflineTaskURIs(uris, saveDirID)
 }
 
 func (d *driverBackend) ListOfflineTask(page int64) (driver.OfflineTaskResp, error) {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	return d.cli.ListOfflineTask(page)
 }
 
 func (d *driverBackend) DeleteOfflineTasks(hashes []string, deleteFiles bool) error {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	return d.cli.DeleteOfflineTasks(hashes, deleteFiles)
 }
 
 func (d *driverBackend) QRCodeStart() (*driver.QRCodeSession, error) {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	return d.cli.QRCodeStart()
 }
 
 func (d *driverBackend) QRCodeStatus(s *driver.QRCodeSession) (*driver.QRCodeStatus, error) {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	return d.cli.QRCodeStatus(s)
 }
 
 func (d *driverBackend) QRCodeLoginWithApp(s *driver.QRCodeSession, app driver.LoginApp) (*driver.Credential, error) {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
 	return d.cli.QRCodeLoginWithApp(s, app)
 }
 
@@ -243,43 +322,67 @@ type healthCacheState struct {
 }
 
 type pan115Plugin struct {
-	mu                 sync.RWMutex
-	cookie             string
-	rootConfig         string
-	offlineDirConfig   string
-	userAgent          string
-	mode               string
-	qrApp              driver.LoginApp
-	backend            pan115Backend
-	backendFactory     func(cookie, ua string) (pan115Backend, error)
-	nowFunc            func() time.Time
-	cidCache           map[string]cidCacheEntry
-	dirCIDs            map[string]string
-	listedDirs         map[string][]pluginv2.StorageEntry
-	watchCursors       map[string]watchCursorState
-	cursorSeq          uint64
+	mu               sync.RWMutex
+	cookie           string
+	rootConfig       string
+	offlineDirConfig string
+	userAgent        string
+	mode             string
+	qrApp            driver.LoginApp
+	backend          pan115Backend
+	backendFactory   func(cookie, ua string) (pan115Backend, error)
+	nowFunc          func() time.Time
+	guard            *cloudguard.Guard
+	cidCache         map[string]cidCacheEntry
+	dirCIDs          map[string]string
+	listedDirs       map[string][]pluginv2.StorageEntry
+	listedAt         map[string]time.Time
+	watchCursors     map[string]watchCursorState
+	cursorSeq        uint64
 	qrSessions         map[string]qrSessionEntry
 	transfers          map[string]*transferRecord
 	healthCache        healthCacheState
-	rateLimitResetUnix int64
+	needsRecoveryProbe bool
 }
 
 func newPan115Plugin() *pan115Plugin {
-	return &pan115Plugin{
+	p := &pan115Plugin{
 		rootConfig:       "/",
 		offlineDirConfig: "",
 		userAgent:        defaultUA,
 		mode:             pluginv2.DeliveryModeProxy,
 		qrApp:            driver.LoginAppWeb,
-		backendFactory:   newDriverBackend,
 		nowFunc:          time.Now,
 		cidCache:         make(map[string]cidCacheEntry),
 		dirCIDs:          make(map[string]string),
 		listedDirs:       make(map[string][]pluginv2.StorageEntry),
+		listedAt:         make(map[string]time.Time),
 		watchCursors:     make(map[string]watchCursorState),
 		qrSessions:       make(map[string]qrSessionEntry),
 		transfers:        make(map[string]*transferRecord),
 	}
+	p.guard = cloudguard.New(cloudguard.Config{
+		MinInterval:   pan115MinReqInterval,
+		MaxJitter:     pan115MaxReqJitter,
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	})
+	p.backendFactory = p.newDefaultBackend
+	return p
+}
+
+func (p *pan115Plugin) newDefaultBackend(cookie, ua string) (pan115Backend, error) {
+	if normalizePan115Cookie(cookie) != "" {
+		return newDriverBackendWithGuard(cookie, ua, p.guard)
+	}
+	return newDriverBackendWithGuard("", ua, cloudguard.New(cloudguard.Config{
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	}))
 }
 
 func (p *pan115Plugin) now() time.Time {
@@ -337,12 +440,16 @@ func (p *pan115Plugin) Configure(_ context.Context, cfg map[string]string) error
 	p.cidCache = make(map[string]cidCacheEntry)
 	p.dirCIDs = make(map[string]string)
 	p.listedDirs = make(map[string][]pluginv2.StorageEntry)
+	p.listedAt = make(map[string]time.Time)
 	p.watchCursors = make(map[string]watchCursorState)
 	p.healthCache = healthCacheState{}
 	if cookieChanged {
-		p.rateLimitResetUnix = 0
+		p.needsRecoveryProbe = false
 	}
 	p.mu.Unlock()
+	if cookieChanged {
+		p.guard.Reset()
+	}
 	return nil
 }
 
@@ -353,8 +460,8 @@ func (p *pan115Plugin) Health(_ context.Context) (*pluginv2.HealthResponse, erro
 	p.mu.RLock()
 	cookie := p.cookie
 	backend := p.backend
-	resetUnix := p.rateLimitResetUnix
 	cached := p.healthCache
+	needsProbe := p.needsRecoveryProbe
 	p.mu.RUnlock()
 
 	// Unauthenticated plugins MUST stay healthy so YiJie keeps the process alive for QR login.
@@ -365,7 +472,7 @@ func (p *pan115Plugin) Health(_ context.Context) (*pluginv2.HealthResponse, erro
 		}, nil
 	}
 
-	if resetUnix > nowUnix {
+	if resetUnix := p.guard.ResetUnix(); resetUnix > nowUnix {
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -380,9 +487,16 @@ func (p *pan115Plugin) Health(_ context.Context) (*pluginv2.HealthResponse, erro
 		}, nil
 	}
 
-	err := backend.CookieCheck()
+	var err error
+	if needsProbe {
+		err = backend.ProbeDir()
+	} else {
+		err = backend.CookieCheck()
+	}
 	if err == nil {
+		p.guard.RecordSuccess()
 		p.mu.Lock()
+		p.needsRecoveryProbe = false
 		p.healthCache = healthCacheState{
 			message:   "ready",
 			expiresAt: now.Add(healthCheckTTL),
@@ -395,11 +509,7 @@ func (p *pan115Plugin) Health(_ context.Context) (*pluginv2.HealthResponse, erro
 	}
 
 	if isRateLimitErr(err) {
-		nextReset := nowUnix + rateLimitCoolSec
-		p.mu.Lock()
-		p.rateLimitResetUnix = nextReset
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
+		nextReset := p.recordRateLimit(err)
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -409,6 +519,7 @@ func (p *pan115Plugin) Health(_ context.Context) (*pluginv2.HealthResponse, erro
 
 	if isAuthErr(err) {
 		p.mu.Lock()
+		p.needsRecoveryProbe = false
 		p.healthCache = healthCacheState{
 			message:   "auth_expired",
 			expiresAt: now.Add(healthCheckTTL),
@@ -555,7 +666,7 @@ func (p *pan115Plugin) QRAuthPoll(_ context.Context, req pluginv2.QRAuthPollRequ
 		cookieChanged := cookieStr != p.cookie
 		p.cookie = cookieStr
 		p.backend = authedBackend
-		p.rateLimitResetUnix = 0
+		p.needsRecoveryProbe = false
 		p.healthCache = healthCacheState{
 			message:   "ready",
 			expiresAt: now.Add(healthCheckTTL),
@@ -564,10 +675,12 @@ func (p *pan115Plugin) QRAuthPoll(_ context.Context, req pluginv2.QRAuthPollRequ
 			p.cidCache = make(map[string]cidCacheEntry)
 			p.dirCIDs = make(map[string]string)
 			p.listedDirs = make(map[string][]pluginv2.StorageEntry)
+			p.listedAt = make(map[string]time.Time)
 			p.watchCursors = make(map[string]watchCursorState)
 		}
 		delete(p.qrSessions, sid)
 		p.mu.Unlock()
+		p.guard.Reset()
 
 		return &pluginv2.QRAuthPollResponse{
 			State:   pluginv2.QRAuthStateConfirmed,
@@ -614,67 +727,104 @@ func (p *pan115Plugin) QRAuthPoll(_ context.Context, req pluginv2.QRAuthPollRequ
 // -----------------------------------------------------------------------------
 
 func (p *pan115Plugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
+	if ctx.Err() != nil {
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 	backend, rootConfig, _, _, err := p.authedSnapshot()
 	if err != nil {
 		return nil, err
 	}
 
-	rootCID, err := p.resolveRootCID(ctx, backend, rootConfig)
-	if err != nil {
-		return nil, err
-	}
-
-	dirPath := normalizeRemotePath(req.Path)
-	relPath := relativeToRootPath(rootConfig, dirPath)
-	cid := strings.TrimSpace(req.RemoteRef)
-	if cid == "" || (strings.TrimSpace(req.Path) != "" && dirPath != "/") {
-		cid, err = p.resolveDirCID(ctx, backend, rootCID, relPath)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	files, err := backend.List(cid)
-	if err != nil {
-		return nil, p.classify115Err(fmt.Sprintf("列举目录 %q 失败", dirPath), err)
-	}
-
-	entries := make([]pluginv2.StorageEntry, 0, len(files))
-	now := p.now()
-	p.mu.Lock()
-	p.dirCIDs[dirPath] = cid
-	p.cidCache[cidCacheKey(rootCID, relPath)] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
-	for _, f := range files {
-		entry := fileToStorageEntry(dirPath, f)
-		entries = append(entries, entry)
-		if entry.IsDir && entry.RemoteRef != "" {
-			childPath := path.Join(dirPath, entry.Name)
-			childRelPath := path.Join(relPath, entry.Name)
-			p.cidCache[cidCacheKey(rootCID, childRelPath)] = cidCacheEntry{cid: entry.RemoteRef, expiresAt: now.Add(cidCacheTTL)}
-			p.dirCIDs[childPath] = entry.RemoteRef
-		}
-	}
-	p.mu.Unlock()
-
-	sortStorageEntries(entries)
-
-	// Store full unpaginated directory snapshot for incremental WatchChanges diffing.
-	snapshotCopy := append([]pluginv2.StorageEntry(nil), entries...)
-	p.mu.Lock()
-	p.listedDirs[dirPath] = snapshotCopy
-	var changeCursor string
-	if strings.TrimSpace(req.Cursor) == "" {
-		changeCursor = p.issueWatchCursorLocked(dirPath, nil)
-	}
-	p.mu.Unlock()
-
 	offset := 0
 	if rawCursor := strings.TrimSpace(req.Cursor); rawCursor != "" {
-		parsed, err := strconv.Atoi(rawCursor)
-		if err != nil || parsed < 0 {
+		parsed, pErr := strconv.Atoi(rawCursor)
+		if pErr != nil || parsed < 0 {
 			return nil, status.Errorf(codes.InvalidArgument, "无效的分页 cursor: %q", req.Cursor)
 		}
 		offset = parsed
+	}
+
+	dirPath := normalizeRemotePath(req.Path)
+	now := p.now()
+
+	var entries []pluginv2.StorageEntry
+	var changeCursor string
+
+	ttl := dirFreshCacheTTL
+	if offset > 0 {
+		ttl = dirPageCacheTTL
+	}
+	p.mu.Lock()
+	if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < ttl {
+		if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
+			entries = cachedEntries
+			if offset == 0 {
+				changeCursor = p.issueWatchCursorLocked(dirPath, nil)
+			}
+		}
+	}
+	p.mu.Unlock()
+
+	if entries == nil {
+		if err := p.checkCooldown(); err != nil {
+			return nil, err
+		}
+
+		relPath := relativeToRootPath(rootConfig, dirPath)
+		cid := strings.TrimSpace(req.RemoteRef)
+		var rootCID string
+		if cid == "" {
+			rootCID, err = p.resolveRootCID(ctx, backend, rootConfig)
+			if err != nil {
+				return nil, err
+			}
+			cid, err = p.resolveDirCID(ctx, backend, rootCID, relPath)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			rootCID = p.cachedRootCID(rootConfig)
+		}
+
+		files, lErr := backend.List(cid)
+		if lErr != nil {
+			return nil, p.classify115Err(fmt.Sprintf("列举目录 %q 失败", dirPath), lErr)
+		}
+		p.guard.RecordSuccess()
+
+		entries = make([]pluginv2.StorageEntry, 0, len(files))
+		for _, f := range files {
+			entries = append(entries, fileToStorageEntry(dirPath, f))
+		}
+		sortStorageEntries(entries)
+
+		snapshotCopy := append([]pluginv2.StorageEntry(nil), entries...)
+		p.mu.Lock()
+		p.dirCIDs[dirPath] = cid
+		if rootCID != "" {
+			p.cidCache[cidCacheKey(rootCID, relPath)] = cidCacheEntry{cid: cid, expiresAt: now.Add(cidCacheTTL)}
+		}
+		for _, entry := range entries {
+			if entry.IsDir && entry.RemoteRef != "" {
+				childPath := path.Join(dirPath, entry.Name)
+				childRelPath := path.Join(relPath, entry.Name)
+				if rootCID != "" {
+					p.cidCache[cidCacheKey(rootCID, childRelPath)] = cidCacheEntry{cid: entry.RemoteRef, expiresAt: now.Add(cidCacheTTL)}
+				}
+				p.dirCIDs[childPath] = entry.RemoteRef
+			}
+		}
+		p.listedDirs[dirPath] = snapshotCopy
+		p.listedAt[dirPath] = now
+		p.needsRecoveryProbe = false
+		p.healthCache = healthCacheState{
+			message:   "ready",
+			expiresAt: now.Add(healthCheckTTL),
+		}
+		if offset == 0 {
+			changeCursor = p.issueWatchCursorLocked(dirPath, nil)
+		}
+		p.mu.Unlock()
 	}
 
 	pageSize := int(req.PageSize)
@@ -738,9 +888,17 @@ func (p *pan115Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 			HasMore:    hasMore,
 		}, nil
 	}
+	if p.countBaselineDirsLocked(rootPath) > maxWatchDirs {
+		p.mu.Unlock()
+		return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+	}
 	baseline := p.collectBaselineLocked(rootPath)
 	knownRootCID := p.dirCIDs[rootPath]
 	p.mu.Unlock()
+
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	rootCID, err := p.resolveRootCID(ctx, backend, rootConfig)
 	if err != nil {
@@ -755,6 +913,9 @@ func (p *pan115Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 
 	currentDirs, currentFiles, currentCIDs, err := p.crawlTree(ctx, backend, rootPath, knownRootCID, maxWatchDepth)
 	if err != nil {
+		if errors.Is(err, errWatchTreeTooLarge) {
+			return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+		}
 		return nil, err
 	}
 
@@ -810,6 +971,9 @@ func (p *pan115Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 func (p *pan115Plugin) ResolveStream(_ context.Context, req pluginv2.ResolveStreamRequest) (*pluginv2.ResolveStreamResponse, error) {
 	backend, _, ua, defaultMode, err := p.authedSnapshot()
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -888,6 +1052,9 @@ func (p *pan115Plugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitTr
 	if err != nil {
 		return nil, err
 	}
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	link := strings.TrimSpace(req.ResourceToken)
 	if link == "" {
@@ -961,6 +1128,9 @@ func (p *pan115Plugin) SubmitTransfer(ctx context.Context, req pluginv2.SubmitTr
 func (p *pan115Plugin) GetTransferStatus(ctx context.Context, req pluginv2.GetTransferStatusRequest) (*pluginv2.GetTransferStatusResponse, error) {
 	backend, _, _, _, err := p.authedSnapshot()
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -1049,6 +1219,9 @@ func (p *pan115Plugin) CancelTransfer(_ context.Context, req pluginv2.CancelTran
 	if err != nil {
 		return nil, err
 	}
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	transferID := strings.TrimSpace(req.TransferID)
 	if transferID == "" {
@@ -1135,6 +1308,23 @@ func relativeToRootPath(rootConfig, dirPath string) string {
 		return normalizeRemotePath(strings.TrimPrefix(normDir, normRoot))
 	}
 	return normDir
+}
+
+func (p *pan115Plugin) cachedRootCID(rootConfig string) string {
+	if rootConfig == "" || rootConfig == "/" || rootConfig == "0" {
+		return "0"
+	}
+	if isDigits(rootConfig) {
+		return rootConfig
+	}
+	now := p.now()
+	p.mu.RLock()
+	cached, ok := p.cidCache[cidCacheKey("0", normalizeRemotePath(rootConfig))]
+	p.mu.RUnlock()
+	if ok && now.Before(cached.expiresAt) && cached.cid != "" {
+		return cached.cid
+	}
+	return ""
 }
 
 func (p *pan115Plugin) resolveRootCID(ctx context.Context, backend pan115Backend, rootConfig string) (string, error) {
@@ -1231,6 +1421,9 @@ func (p *pan115Plugin) resolveDirCID(ctx context.Context, backend pan115Backend,
 			continue
 		}
 
+		if err := p.checkCooldown(); err != nil {
+			return "", err
+		}
 		entries, err := backend.List(curCID)
 		if err != nil {
 			return "", p.classify115Err(fmt.Sprintf("定位目录 %q 失败", normPath), err)
@@ -1307,6 +1500,9 @@ func (p *pan115Plugin) crawlTree(
 		if ctx.Err() != nil {
 			return nil, nil, nil, status.FromContextError(ctx.Err()).Err()
 		}
+		if err := p.checkCooldown(); err != nil {
+			return nil, nil, nil, err
+		}
 		cur := queue[0]
 		queue = queue[1:]
 
@@ -1325,6 +1521,9 @@ func (p *pan115Plugin) crawlTree(
 					childPath := path.Join(cur.path, entry.Name)
 					if !visited[childPath] {
 						visited[childPath] = true
+						if len(visited) > maxWatchDirs {
+							return nil, nil, nil, errWatchTreeTooLarge
+						}
 						queue = append(queue, queueItem{
 							path:  childPath,
 							cid:   entry.RemoteRef,
@@ -1342,6 +1541,16 @@ func (p *pan115Plugin) crawlTree(
 		dirs[cur.path] = dirEntries
 	}
 	return dirs, files, cids, nil
+}
+
+func (p *pan115Plugin) countBaselineDirsLocked(rootPath string) int {
+	count := 0
+	for dirPath := range p.listedDirs {
+		if pathWithinRoot(dirPath, rootPath) {
+			count++
+		}
+	}
+	return count
 }
 
 func (p *pan115Plugin) collectBaselineLocked(rootPath string) map[string]pluginv2.StorageEntry {
@@ -1371,6 +1580,7 @@ func (p *pan115Plugin) replaceListedSubtreeLocked(
 	for dirPath := range p.listedDirs {
 		if pathWithinRoot(dirPath, rootPath) {
 			delete(p.listedDirs, dirPath)
+			delete(p.listedAt, dirPath)
 		}
 	}
 	for dirPath := range p.dirCIDs {
@@ -1380,6 +1590,7 @@ func (p *pan115Plugin) replaceListedSubtreeLocked(
 	}
 	for dirPath, entries := range currentDirs {
 		p.listedDirs[dirPath] = append([]pluginv2.StorageEntry(nil), entries...)
+		p.listedAt[dirPath] = now
 	}
 	for dirPath, cid := range currentCIDs {
 		p.dirCIDs[dirPath] = cid
@@ -1572,6 +1783,36 @@ func collectTransferFiles(
 	return out
 }
 
+func (p *pan115Plugin) checkCooldown() error {
+	if err := p.guard.CheckCooldown(); err != nil {
+		var rlErr *cloudguard.RateLimitError
+		var resetUnix int64
+		if errors.As(err, &rlErr) {
+			resetUnix = rlErr.ResetUnix
+		}
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("115", resetUnix, p.now()))
+	}
+	return nil
+}
+
+func (p *pan115Plugin) recordRateLimit(err error) int64 {
+	now := p.now()
+	var rlErr *cloudguard.RateLimitError
+	if errors.As(err, &rlErr) && rlErr.ResetUnix > now.Unix() {
+		p.mu.Lock()
+		p.needsRecoveryProbe = true
+		p.healthCache = healthCacheState{}
+		p.mu.Unlock()
+		return rlErr.ResetUnix
+	}
+	resetUnix := p.guard.TripRateLimit(0)
+	p.mu.Lock()
+	p.needsRecoveryProbe = true
+	p.healthCache = healthCacheState{}
+	p.mu.Unlock()
+	return resetUnix
+}
+
 func (p *pan115Plugin) classify115Err(prefix string, err error) error {
 	if err == nil {
 		return nil
@@ -1580,12 +1821,8 @@ func (p *pan115Plugin) classify115Err(prefix string, err error) error {
 		return err
 	}
 	if isRateLimitErr(err) {
-		now := p.now()
-		p.mu.Lock()
-		p.rateLimitResetUnix = now.Unix() + rateLimitCoolSec
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
-		return status.Error(codes.ResourceExhausted, "115 风控限流，请稍后重试")
+		resetUnix := p.recordRateLimit(err)
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("115", resetUnix, p.now()))
 	}
 	if isAuthErr(err) {
 		now := p.now()
@@ -1604,16 +1841,7 @@ func (p *pan115Plugin) classify115Err(prefix string, err error) error {
 }
 
 func isRateLimitErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	for _, needle := range []string{"429", "too many", "rate limit", "限流", "风控", "频繁", "异常操作", "滑动验证"} {
-		if strings.Contains(msg, needle) {
-			return true
-		}
-	}
-	return false
+	return cloudguard.IsRateLimitError(err)
 }
 
 func isAuthErr(err error) bool {
@@ -1653,23 +1881,7 @@ func isNotFoundErr(err error) bool {
 }
 
 func sanitizeErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	// Strip URL query strings or cookie-like fragments to avoid leaking secrets in logs/errors.
-	if idx := strings.Index(msg, "UID="); idx >= 0 {
-		msg = msg[:idx] + "[redacted]"
-	}
-	if idx := strings.Index(msg, "SEID="); idx >= 0 {
-		msg = msg[:idx] + "[redacted]"
-	}
-	if idx := strings.Index(msg, "https://"); idx >= 0 {
-		if q := strings.Index(msg[idx:], "?"); q > 0 {
-			msg = msg[:idx+q] + "?[redacted]"
-		}
-	}
-	return msg
+	return cloudguard.SanitizeError(err, "UID", "CID", "SEID", "KID")
 }
 
 func fileToStorageEntry(dirPath string, f driver.File) pluginv2.StorageEntry {

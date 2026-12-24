@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,18 +18,27 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
 const (
-	pluginIDAlipan   = "alipan-storage"
-	healthCheckTTL   = 5 * time.Minute
-	degradedCheckTTL = 30 * time.Second
-	fidCacheTTL      = 5 * time.Minute
-	qrSessionTTL     = 10 * time.Minute
-	rateLimitCoolSec = int64(60)
-	maxWatchDepth    = 16
+	pluginIDAlipan      = "alipan-storage"
+	healthCheckTTL      = 5 * time.Minute
+	degradedCheckTTL    = 30 * time.Second
+	fidCacheTTL         = 30 * time.Minute
+	dirPageCacheTTL     = 10 * time.Minute
+	dirFreshCacheTTL    = 30 * time.Second
+	qrSessionTTL        = 10 * time.Minute
+	alipanMinInterval   = 400 * time.Millisecond
+	alipanMaxJitter     = 200 * time.Millisecond
+	rateLimitInitCool   = 3 * time.Minute
+	rateLimitMaxCool    = 30 * time.Minute
+	maxWatchDepth       = 16
+	maxWatchDirs        = 120
 )
+
+var errWatchTreeTooLarge = errors.New("watch tree exceeds max directory limit")
 
 // pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
 var pluginVersion = "dev"
@@ -141,44 +149,65 @@ type healthCacheState struct {
 }
 
 type alipanPlugin struct {
-	mu                 sync.RWMutex
-	refreshToken       string
-	clientID           string
-	clientSecret       string
-	oauthTokenURL      string
-	driveType          string
-	driveID            string
-	rootConfig         string
-	mode               string
-	backend            alipanBackend
-	qrBackend          alipanBackend
-	backendFactory     func(clientID, clientSecret, oauthTokenURL, refreshToken string) (alipanBackend, error)
-	nowFunc            func() time.Time
-	fidCache           map[string]fidCacheEntry
-	dirFIDs            map[string]string
-	listedDirs         map[string][]pluginv2.StorageEntry
-	listedAt           map[string]time.Time
-	watchCursors       map[string]watchCursorState
-	cursorSeq          uint64
-	qrSessions         map[string]qrSessionEntry
-	healthCache        healthCacheState
-	rateLimitResetUnix int64
+	mu             sync.RWMutex
+	refreshToken   string
+	clientID       string
+	clientSecret   string
+	oauthTokenURL  string
+	driveType      string
+	driveID        string
+	rootConfig     string
+	mode           string
+	backend        alipanBackend
+	qrBackend      alipanBackend
+	backendFactory func(clientID, clientSecret, oauthTokenURL, refreshToken string) (alipanBackend, error)
+	nowFunc        func() time.Time
+	guard          *cloudguard.Guard
+	fidCache       map[string]fidCacheEntry
+	dirFIDs        map[string]string
+	listedDirs     map[string][]pluginv2.StorageEntry
+	listedAt       map[string]time.Time
+	watchCursors   map[string]watchCursorState
+	cursorSeq      uint64
+	qrSessions     map[string]qrSessionEntry
+	healthCache    healthCacheState
 }
 
 func newAlipanPlugin() *alipanPlugin {
-	return &alipanPlugin{
-		driveType:      "resource",
-		rootConfig:     "/",
-		mode:           pluginv2.DeliveryModeRedirect,
-		backendFactory: newHTTPAlipanBackend,
-		nowFunc:        time.Now,
-		fidCache:       make(map[string]fidCacheEntry),
-		dirFIDs:        make(map[string]string),
-		listedDirs:     make(map[string][]pluginv2.StorageEntry),
-		listedAt:       make(map[string]time.Time),
-		watchCursors:   make(map[string]watchCursorState),
-		qrSessions:     make(map[string]qrSessionEntry),
+	p := &alipanPlugin{
+		driveType:    "resource",
+		rootConfig:   "/",
+		mode:         pluginv2.DeliveryModeRedirect,
+		nowFunc:      time.Now,
+		fidCache:     make(map[string]fidCacheEntry),
+		dirFIDs:      make(map[string]string),
+		listedDirs:   make(map[string][]pluginv2.StorageEntry),
+		listedAt:     make(map[string]time.Time),
+		watchCursors: make(map[string]watchCursorState),
+		qrSessions:   make(map[string]qrSessionEntry),
 	}
+	p.guard = cloudguard.New(cloudguard.Config{
+		MinInterval:   alipanMinInterval,
+		MaxJitter:     alipanMaxJitter,
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	})
+	p.backendFactory = p.newDefaultBackend
+	return p
+}
+
+func (p *alipanPlugin) newDefaultBackend(clientID, clientSecret, oauthTokenURL, refreshToken string) (alipanBackend, error) {
+	if strings.TrimSpace(refreshToken) != "" {
+		return newHTTPAlipanBackendWithGuard(clientID, clientSecret, oauthTokenURL, refreshToken, p.guard)
+	}
+	return newHTTPAlipanBackendWithGuard(clientID, clientSecret, oauthTokenURL, "", cloudguard.New(cloudguard.Config{
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	}))
 }
 
 func (p *alipanPlugin) now() time.Time {
@@ -227,7 +256,6 @@ func (p *alipanPlugin) Configure(_ context.Context, cfg map[string]string) error
 	if authChanged {
 		p.driveID = ""
 		p.qrBackend = nil
-		p.rateLimitResetUnix = 0
 	}
 	p.rootConfig = rootConfig
 	p.mode = mode
@@ -239,6 +267,9 @@ func (p *alipanPlugin) Configure(_ context.Context, cfg map[string]string) error
 	p.watchCursors = make(map[string]watchCursorState)
 	p.healthCache = healthCacheState{}
 	p.mu.Unlock()
+	if authChanged {
+		p.guard.Reset()
+	}
 	return nil
 }
 
@@ -253,7 +284,6 @@ func (p *alipanPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, er
 	oauthTokenURL := p.oauthTokenURL
 	driveType := p.driveType
 	backend := p.backend
-	resetUnix := p.rateLimitResetUnix
 	cached := p.healthCache
 	p.mu.RUnlock()
 
@@ -263,7 +293,7 @@ func (p *alipanPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, er
 	if refreshToken == "" || backend == nil {
 		return &pluginv2.HealthResponse{Healthy: true, Message: "awaiting_auth"}, nil
 	}
-	if resetUnix > nowUnix {
+	if resetUnix := p.guard.ResetUnix(); resetUnix > nowUnix {
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -287,11 +317,7 @@ func (p *alipanPlugin) Health(ctx context.Context) (*pluginv2.HealthResponse, er
 	}
 
 	if isRateLimitErr(err) {
-		nextReset := nowUnix + rateLimitCoolSec
-		p.mu.Lock()
-		p.rateLimitResetUnix = nextReset
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
+		nextReset := p.recordRateLimit(err)
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -426,7 +452,6 @@ func (p *alipanPlugin) QRAuthPoll(ctx context.Context, req pluginv2.QRAuthPollRe
 		p.refreshToken = rt
 		p.backend = authedBackend
 		p.driveID = ""
-		p.rateLimitResetUnix = 0
 		p.healthCache = healthCacheState{message: "ready", expiresAt: now.Add(healthCheckTTL)}
 		if changed {
 			p.fidCache = make(map[string]fidCacheEntry)
@@ -437,6 +462,7 @@ func (p *alipanPlugin) QRAuthPoll(ctx context.Context, req pluginv2.QRAuthPollRe
 		}
 		delete(p.qrSessions, sid)
 		p.mu.Unlock()
+		p.guard.Reset()
 
 		return &pluginv2.QRAuthPollResponse{
 			State:   pluginv2.QRAuthStateConfirmed,
@@ -483,29 +509,41 @@ func (p *alipanPlugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest)
 	var entries []pluginv2.StorageEntry
 	var changeCursor string
 
+	ttl := dirFreshCacheTTL
 	if offset > 0 {
-		p.mu.RLock()
-		if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < fidCacheTTL {
-			if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
-				entries = cachedEntries
+		ttl = dirPageCacheTTL
+	}
+	p.mu.Lock()
+	if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < ttl {
+		if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
+			entries = cachedEntries
+			if offset == 0 {
+				changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 			}
 		}
-		p.mu.RUnlock()
 	}
+	p.mu.Unlock()
 
 	if entries == nil {
-		rootFID, rErr := p.resolveRootFID(ctx, backend, driveID, rootConfig)
-		if rErr != nil {
-			return nil, rErr
+		if err := p.checkCooldown(); err != nil {
+			return nil, err
 		}
 
 		relPath := relativeToRootPath(rootConfig, dirPath)
 		fid := strings.TrimSpace(req.RemoteRef)
-		if fid == "" || (strings.TrimSpace(req.Path) != "" && dirPath != "/") {
+		var rootFID string
+		var rErr error
+		if fid == "" {
+			rootFID, rErr = p.resolveRootFID(ctx, backend, driveID, rootConfig)
+			if rErr != nil {
+				return nil, rErr
+			}
 			fid, rErr = p.resolveDirFID(ctx, backend, driveID, rootFID, relPath)
 			if rErr != nil {
 				return nil, rErr
 			}
+		} else {
+			rootFID = p.cachedRootFID(driveID, rootConfig)
 		}
 
 		files, lErr := backend.List(ctx, driveID, fid)
@@ -522,15 +560,20 @@ func (p *alipanPlugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest)
 		snapshotCopy := append([]pluginv2.StorageEntry(nil), entries...)
 		p.mu.Lock()
 		p.dirFIDs[dirPath] = fid
-		p.fidCache[fidCacheKey(driveID, rootFID, relPath)] = fidCacheEntry{fid: fid, expiresAt: now.Add(fidCacheTTL)}
+		if rootFID != "" {
+			p.fidCache[fidCacheKey(driveID, rootFID, relPath)] = fidCacheEntry{fid: fid, expiresAt: now.Add(fidCacheTTL)}
+		}
 		for _, entry := range entries {
 			if entry.IsDir && entry.RemoteRef != "" {
-				p.fidCache[fidCacheKey(driveID, rootFID, path.Join(relPath, entry.Name))] = fidCacheEntry{fid: entry.RemoteRef, expiresAt: now.Add(fidCacheTTL)}
+				if rootFID != "" {
+					p.fidCache[fidCacheKey(driveID, rootFID, path.Join(relPath, entry.Name))] = fidCacheEntry{fid: entry.RemoteRef, expiresAt: now.Add(fidCacheTTL)}
+				}
 				p.dirFIDs[path.Join(dirPath, entry.Name)] = entry.RemoteRef
 			}
 		}
 		p.listedDirs[dirPath] = snapshotCopy
 		p.listedAt[dirPath] = now
+		p.healthCache = healthCacheState{message: "ready", expiresAt: now.Add(healthCheckTTL)}
 		if offset == 0 {
 			changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 		}
@@ -598,9 +641,17 @@ func (p *alipanPlugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 			HasMore:    hasMore,
 		}, nil
 	}
+	if p.countBaselineDirsLocked(rootPath) > maxWatchDirs {
+		p.mu.Unlock()
+		return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+	}
 	baseline := p.collectBaselineLocked(rootPath)
 	knownRootFID := p.dirFIDs[rootPath]
 	p.mu.Unlock()
+
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	rootFID, err := p.resolveRootFID(ctx, backend, driveID, rootConfig)
 	if err != nil {
@@ -615,6 +666,9 @@ func (p *alipanPlugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 
 	currentDirs, currentFiles, currentFIDs, err := p.crawlTree(ctx, backend, driveID, rootPath, knownRootFID, maxWatchDepth)
 	if err != nil {
+		if errors.Is(err, errWatchTreeTooLarge) {
+			return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+		}
 		return nil, err
 	}
 
@@ -670,6 +724,9 @@ func (p *alipanPlugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 func (p *alipanPlugin) ResolveStream(ctx context.Context, req pluginv2.ResolveStreamRequest) (*pluginv2.ResolveStreamResponse, error) {
 	backend, driveID, _, defaultMode, err := p.authedSnapshot(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -825,6 +882,23 @@ func relativeToRootPath(rootConfig, dirPath string) string {
 	return normDir
 }
 
+func (p *alipanPlugin) cachedRootFID(driveID, rootConfig string) string {
+	if rootConfig == "" || rootConfig == "/" || rootConfig == "root" {
+		return "root"
+	}
+	if isHexFileID(rootConfig) {
+		return rootConfig
+	}
+	now := p.now()
+	p.mu.RLock()
+	cached, ok := p.fidCache[fidCacheKey(driveID, "root", normalizeRemotePath(rootConfig))]
+	p.mu.RUnlock()
+	if ok && now.Before(cached.expiresAt) && cached.fid != "" {
+		return cached.fid
+	}
+	return ""
+}
+
 func (p *alipanPlugin) resolveRootFID(ctx context.Context, backend alipanBackend, driveID, rootConfig string) (string, error) {
 	if rootConfig == "" || rootConfig == "/" || rootConfig == "root" {
 		return "root", nil
@@ -872,6 +946,9 @@ func (p *alipanPlugin) resolveDirFID(ctx context.Context, backend alipanBackend,
 			continue
 		}
 
+		if err := p.checkCooldown(); err != nil {
+			return "", err
+		}
 		entries, err := backend.List(ctx, driveID, curFID)
 		if err != nil {
 			return "", p.classifyErr(fmt.Sprintf("定位目录 %q 失败", normPath), err)
@@ -925,6 +1002,9 @@ func (p *alipanPlugin) crawlTree(
 		if ctx.Err() != nil {
 			return nil, nil, nil, status.FromContextError(ctx.Err()).Err()
 		}
+		if err := p.checkCooldown(); err != nil {
+			return nil, nil, nil, err
+		}
 		cur := queue[0]
 		queue = queue[1:]
 
@@ -943,6 +1023,9 @@ func (p *alipanPlugin) crawlTree(
 					childPath := path.Join(cur.path, entry.Name)
 					if !visited[childPath] {
 						visited[childPath] = true
+						if len(visited) > maxWatchDirs {
+							return nil, nil, nil, errWatchTreeTooLarge
+						}
 						queue = append(queue, queueItem{
 							path:  childPath,
 							fid:   entry.RemoteRef,
@@ -960,6 +1043,16 @@ func (p *alipanPlugin) crawlTree(
 		dirs[cur.path] = dirEntries
 	}
 	return dirs, files, fids, nil
+}
+
+func (p *alipanPlugin) countBaselineDirsLocked(rootPath string) int {
+	count := 0
+	for dirPath := range p.listedDirs {
+		if pathWithinRoot(dirPath, rootPath) {
+			count++
+		}
+	}
+	return count
 }
 
 func (p *alipanPlugin) collectBaselineLocked(rootPath string) map[string]pluginv2.StorageEntry {
@@ -990,6 +1083,7 @@ func (p *alipanPlugin) replaceListedSubtreeLocked(
 	for dirPath := range p.listedDirs {
 		if pathWithinRoot(dirPath, rootPath) {
 			delete(p.listedDirs, dirPath)
+			delete(p.listedAt, dirPath)
 		}
 	}
 	for dirPath := range p.dirFIDs {
@@ -1037,6 +1131,34 @@ func (p *alipanPlugin) consumeWatchPendingLocked(rootPath string, changes []plug
 	return changes, nextCursor, false
 }
 
+func (p *alipanPlugin) checkCooldown() error {
+	if err := p.guard.CheckCooldown(); err != nil {
+		var rlErr *cloudguard.RateLimitError
+		var resetUnix int64
+		if errors.As(err, &rlErr) {
+			resetUnix = rlErr.ResetUnix
+		}
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("阿里云盘", resetUnix, p.now()))
+	}
+	return nil
+}
+
+func (p *alipanPlugin) recordRateLimit(err error) int64 {
+	now := p.now()
+	var rlErr *cloudguard.RateLimitError
+	if errors.As(err, &rlErr) && rlErr.ResetUnix > now.Unix() {
+		p.mu.Lock()
+		p.healthCache = healthCacheState{}
+		p.mu.Unlock()
+		return rlErr.ResetUnix
+	}
+	resetUnix := p.guard.TripRateLimit(0)
+	p.mu.Lock()
+	p.healthCache = healthCacheState{}
+	p.mu.Unlock()
+	return resetUnix
+}
+
 func (p *alipanPlugin) classifyErr(prefix string, err error) error {
 	if err == nil {
 		return nil
@@ -1045,12 +1167,8 @@ func (p *alipanPlugin) classifyErr(prefix string, err error) error {
 		return err
 	}
 	if isRateLimitErr(err) {
-		now := p.now()
-		p.mu.Lock()
-		p.rateLimitResetUnix = now.Unix() + rateLimitCoolSec
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
-		return status.Error(codes.ResourceExhausted, "阿里云盘请求过于频繁，请稍后重试")
+		resetUnix := p.recordRateLimit(err)
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("阿里云盘", resetUnix, p.now()))
 	}
 	if isAuthErr(err) {
 		now := p.now()
@@ -1075,26 +1193,15 @@ func isRateLimitErr(err error) bool {
 	if errors.Is(err, errAlipanRateLimit) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "429") || strings.Contains(msg, "too many")
+	return cloudguard.IsRateLimitError(err)
 }
 
 func isAuthErr(err error) bool {
 	return err != nil && errors.Is(err, errAlipanAuth)
 }
 
-var (
-	urlQueryRe    = regexp.MustCompile(`(https?://[^\s"'<>?]+)\?[^\s"'<>]*`)
-	secretParamRe = regexp.MustCompile(`(?i)\b(client_secret|refresh_token|access_token|authCode)=[^&\s;"'<>]+`)
-)
-
 func sanitizeErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := urlQueryRe.ReplaceAllString(err.Error(), `$1?[redacted]`)
-	msg = secretParamRe.ReplaceAllString(msg, `$1=[redacted]`)
-	return msg
+	return cloudguard.SanitizeError(err, "client_secret", "refresh_token", "access_token", "authCode")
 }
 
 func alipanFileToStorageEntry(dirPath string, f alipanFile) pluginv2.StorageEntry {

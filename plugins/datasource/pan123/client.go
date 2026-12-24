@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
@@ -60,8 +61,23 @@ type httpPan123Backend struct {
 }
 
 func newHTTPPan123Backend(clientID, clientSecret string) (pan123Backend, error) {
+	return newHTTPPan123BackendWithGuard(clientID, clientSecret, cloudguard.New(cloudguard.Config{
+		MinInterval:   400 * time.Millisecond,
+		MaxJitter:     200 * time.Millisecond,
+		InitialCool:   3 * time.Minute,
+		MaxCool:       30 * time.Minute,
+		BackoffFactor: 2.0,
+	}))
+}
+
+func newHTTPPan123BackendWithGuard(clientID, clientSecret string, g *cloudguard.Guard) (pan123Backend, error) {
+	httpCli := pluginv2.HTTPClientWithPermissions(pan123Manifest().Permissions, 30*time.Second)
+	httpCli.Transport = cloudguard.WrapTransport(httpCli.Transport, cloudguard.TransportOptions{
+		Guard:        g,
+		CheckHTMLWAF: true,
+	})
 	return &httpPan123Backend{
-		httpCli:      pluginv2.HTTPClientWithPermissions(pan123Manifest().Permissions, 30*time.Second),
+		httpCli:      httpCli,
 		baseURL:      defaultPan123BaseURL,
 		clientID:     strings.TrimSpace(clientID),
 		clientSecret: strings.TrimSpace(clientSecret),
@@ -115,7 +131,7 @@ func (b *httpPan123Backend) getAccessToken(ctx context.Context, forceRefresh boo
 		return "", err
 	}
 
-	if resp.StatusCode == http.StatusTooManyRequests {
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusMethodNotAllowed {
 		return "", errPan123RateLimit
 	}
 
@@ -196,7 +212,7 @@ func (b *httpPan123Backend) doAPI(ctx context.Context, method, endpointPath stri
 			return rErr
 		}
 
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusMethodNotAllowed {
 			return errPan123RateLimit
 		}
 		if resp.StatusCode == http.StatusUnauthorized {

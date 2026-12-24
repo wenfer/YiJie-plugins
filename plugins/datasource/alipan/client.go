@@ -16,6 +16,7 @@ import (
 
 	qrcode "github.com/skip2/go-qrcode"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
@@ -103,8 +104,23 @@ type httpAlipanBackend struct {
 }
 
 func newHTTPAlipanBackend(clientID, clientSecret, oauthTokenURL, refreshToken string) (alipanBackend, error) {
+	return newHTTPAlipanBackendWithGuard(clientID, clientSecret, oauthTokenURL, refreshToken, cloudguard.New(cloudguard.Config{
+		MinInterval:   400 * time.Millisecond,
+		MaxJitter:     200 * time.Millisecond,
+		InitialCool:   3 * time.Minute,
+		MaxCool:       30 * time.Minute,
+		BackoffFactor: 2.0,
+	}))
+}
+
+func newHTTPAlipanBackendWithGuard(clientID, clientSecret, oauthTokenURL, refreshToken string, g *cloudguard.Guard) (alipanBackend, error) {
+	httpCli := pluginv2.HTTPClientWithPermissions(alipanManifest().Permissions, 30*time.Second)
+	httpCli.Transport = cloudguard.WrapTransport(httpCli.Transport, cloudguard.TransportOptions{
+		Guard:        g,
+		CheckHTMLWAF: true,
+	})
 	return &httpAlipanBackend{
-		httpCli:       pluginv2.HTTPClientWithPermissions(alipanManifest().Permissions, 30*time.Second),
+		httpCli:       httpCli,
 		baseURL:       defaultAlipanBaseURL,
 		clientID:      strings.TrimSpace(clientID),
 		clientSecret:  strings.TrimSpace(clientSecret),
@@ -179,7 +195,7 @@ func (b *httpAlipanBackend) getAccessToken(ctx context.Context, forceRefresh boo
 	if err != nil {
 		return "", err
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusMethodNotAllowed {
 		return "", errAlipanRateLimit
 	}
 
@@ -253,7 +269,7 @@ func (b *httpAlipanBackend) doAPI(ctx context.Context, method, endpointPath stri
 			return rErr
 		}
 
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusMethodNotAllowed {
 			return errAlipanRateLimit
 		}
 		if resp.StatusCode == http.StatusUnauthorized {

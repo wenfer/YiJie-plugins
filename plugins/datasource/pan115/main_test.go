@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +22,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
@@ -28,6 +31,11 @@ type mock115Backend struct {
 
 	cookieErr   error
 	cookieCalls atomic.Int32
+	probeErr    error
+	probeCalls  atomic.Int32
+	dirCalls    atomic.Int32
+	listCalls   atomic.Int32
+	listErr     error
 
 	dirCIDs map[string]string
 	dirs    map[string][]driver.File
@@ -66,7 +74,16 @@ func (m *mock115Backend) CookieCheck() error {
 	return err
 }
 
+func (m *mock115Backend) ProbeDir() error {
+	m.probeCalls.Add(1)
+	m.mu.Lock()
+	err := m.probeErr
+	m.mu.Unlock()
+	return err
+}
+
 func (m *mock115Backend) DirName2CID(dir string) (string, error) {
+	m.dirCalls.Add(1)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if cid, ok := m.dirCIDs[dir]; ok {
@@ -76,8 +93,12 @@ func (m *mock115Backend) DirName2CID(dir string) (string, error) {
 }
 
 func (m *mock115Backend) List(cid string) ([]driver.File, error) {
+	m.listCalls.Add(1)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
 	items, ok := m.dirs[cid]
 	if !ok {
 		return nil, nil
@@ -1014,5 +1035,279 @@ func TestNormalizePan115Cookie(t *testing.T) {
 	incomplete := normalizePan115Cookie("UID=10001_A1; CID=cid123")
 	if err := cr.FromCookie(incomplete); err == nil {
 		t.Fatalf("expected Credential.FromCookie to fail for incomplete cookie")
+	}
+}
+
+func TestListDirCachingRemoteRefAndCooldown(t *testing.T) {
+	mock := newMock115Backend()
+	mock.dirs["cid-tv"] = []driver.File{
+		{FileID: "f1", PickCode: "pc-1", Name: "Ep01.mkv", Size: 100},
+		{FileID: "f2", PickCode: "pc-2", Name: "Ep02.mkv", Size: 200},
+		{FileID: "f3", PickCode: "pc-3", Name: "Ep03.mkv", Size: 300},
+	}
+
+	p, now := newTestPlugin(mock)
+	ctx := context.Background()
+	if err := p.Configure(ctx, map[string]string{"cookie": "UID=1; CID=2; SEID=3"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// RemoteRef must bypass DirName2CID completely.
+	p1, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/整理后/电视剧/国产剧", RemoteRef: "cid-tv", PageSize: 2})
+	if err != nil || !p1.HasMore || len(p1.Entries) != 2 || p1.ChangeCursor == "" {
+		t.Fatalf("unexpected page 1: %+v err=%v", p1, err)
+	}
+	if mock.dirCalls.Load() != 0 || mock.listCalls.Load() != 1 {
+		t.Fatalf("expected dirCalls=0 listCalls=1, got dir=%d list=%d", mock.dirCalls.Load(), mock.listCalls.Load())
+	}
+
+	// Pagination (offset > 0) must reuse cached directory listing.
+	p2, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/整理后/电视剧/国产剧", RemoteRef: "cid-tv", Cursor: p1.NextCursor, PageSize: 2})
+	if err != nil || p2.HasMore || len(p2.Entries) != 1 {
+		t.Fatalf("unexpected page 2: %+v err=%v", p2, err)
+	}
+	if mock.listCalls.Load() != 1 {
+		t.Fatalf("expected pagination cache hit (listCalls=1), got %d", mock.listCalls.Load())
+	}
+
+	// Repeated offset=0 within dirFreshCacheTTL (30s) must hit cache and still issue ChangeCursor.
+	*now = now.Add(10 * time.Second)
+	pFresh, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/整理后/电视剧/国产剧", RemoteRef: "cid-tv", PageSize: 2})
+	if err != nil || len(pFresh.Entries) != 2 || pFresh.ChangeCursor == "" {
+		t.Fatalf("unexpected fresh cache hit: %+v err=%v", pFresh, err)
+	}
+	if mock.listCalls.Load() != 1 {
+		t.Fatalf("expected fresh cache hit (listCalls=1), got %d", mock.listCalls.Load())
+	}
+
+	// After 30s, offset=0 must refetch.
+	*now = now.Add(25 * time.Second)
+	if _, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/整理后/电视剧/国产剧", RemoteRef: "cid-tv", PageSize: 2}); err != nil {
+		t.Fatalf("refetch after TTL failed: %v", err)
+	}
+	if mock.listCalls.Load() != 2 {
+		t.Fatalf("expected refetch after fresh TTL (listCalls=2), got %d", mock.listCalls.Load())
+	}
+
+	// Simulate Aliyun WAF 405 HTML -> ResourceExhausted, no HTML leak, Health rate_limited, cooldown blocks subsequent RPCs.
+	wafHTML := `<!doctypehtml><html lang="zh-cn"><title>405</title><body><div id="block_message">很抱歉，您的访问被阻断。</div><script>errors.aliyun.com</script></body></html>`
+	*now = now.Add(40 * time.Second)
+	mock.mu.Lock()
+	mock.listErr = errors.New(wafHTML)
+	mock.mu.Unlock()
+
+	_, err = p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/整理后/电视剧/国产剧", RemoteRef: "cid-tv"})
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted for WAF 405 HTML, got %v", err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "doctype") || strings.Contains(err.Error(), "block_message") {
+		t.Fatalf("error leaked HTML: %v", err)
+	}
+
+	hl, hErr := p.Health(ctx)
+	if hErr != nil || !hl.Healthy || hl.Message != "rate_limited" || hl.RateLimitResetUnix <= now.Unix() {
+		t.Fatalf("expected Health rate_limited, got %+v err=%v", hl, hErr)
+	}
+
+	callsBefore := mock.listCalls.Load()
+	if _, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/其他目录", RemoteRef: "cid-other"}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected cooldown ResourceExhausted on ListDir, got %v", err)
+	}
+	if _, err := p.WatchChanges(ctx, pluginv2.WatchChangesRequest{RootPath: "/整理后/电视剧/国产剧", Cursor: p1.ChangeCursor}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected cooldown ResourceExhausted on WatchChanges, got %v", err)
+	}
+	if _, err := p.ResolveStream(ctx, pluginv2.ResolveStreamRequest{RemoteRef: "pc-1"}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected cooldown ResourceExhausted on ResolveStream, got %v", err)
+	}
+	if mock.listCalls.Load() != callsBefore {
+		t.Fatalf("expected 0 upstream List calls during cooldown, before=%d after=%d", callsBefore, mock.listCalls.Load())
+	}
+}
+
+func TestDriverBackendHTTP405WAFAndCookieCheck(t *testing.T) {
+	wafHTML := `<!doctypehtml><html lang="zh-cn"><title>405</title><body><div id="block_message">很抱歉，您的访问被阻断。</div></body></html>`
+	var seenReferer atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenReferer.Store(r.Header.Get("Referer"))
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_, _ = io.WriteString(w, wafHTML)
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1700000000, 0)
+	g := cloudguard.New(cloudguard.Config{
+		InitialCool: 5 * time.Minute,
+		MaxCool:     30 * time.Minute,
+		NowFunc:     func() time.Time { return now },
+	})
+	baseTransport := srv.Client().Transport
+	httpCli := &http.Client{
+		Transport: cloudguard.WrapTransport(&rewriteHostTransport{base: baseTransport, target: srv.URL}, cloudguard.TransportOptions{
+			Guard: g,
+			DefaultHeaders: map[string]string{
+				"Referer": "https://115.com/",
+				"Accept":  "application/json, text/plain, */*",
+			},
+			HeaderHosts:  []string{"115.com", ".115.com"},
+			CheckHTMLWAF: true,
+		}),
+	}
+	cli := driver.New()
+	cli.SetHttpClient(httpCli)
+	db := &driverBackend{cli: cli, guard: g}
+
+	p := newPan115Plugin()
+	p.nowFunc = func() time.Time { return now }
+	p.guard = g
+	p.backendFactory = func(_, _ string) (pan115Backend, error) { return db, nil }
+
+	ctx := context.Background()
+	if err := p.Configure(ctx, map[string]string{"cookie": "UID=1; CID=2; SEID=3"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// CookieCheck must surface rate limit rather than auth_expired on HTTP 405 WAF.
+	hl, err := p.Health(ctx)
+	if err != nil || !hl.Healthy || hl.Message != "rate_limited" || hl.RateLimitResetUnix != now.Add(5*time.Minute).Unix() {
+		t.Fatalf("expected Health rate_limited (not auth_expired), got %+v err=%v", hl, err)
+	}
+	if got, _ := seenReferer.Load().(string); got != "https://115.com/" {
+		t.Fatalf("expected Referer https://115.com/, got %q", got)
+	}
+
+	// Reset and verify List also returns ResourceExhausted with clean message.
+	g.Reset()
+	_, err = p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/", RemoteRef: "0"})
+	if status.Code(err) != codes.ResourceExhausted || strings.Contains(strings.ToLower(err.Error()), "doctype") {
+		t.Fatalf("expected clean ResourceExhausted on ListDir HTTP 405, got %v", err)
+	}
+}
+
+type rewriteHostTransport struct {
+	base   http.RoundTripper
+	target string
+}
+
+func (t *rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = "http"
+	clone.URL.Host = strings.TrimPrefix(t.target, "http://")
+	return t.base.RoundTrip(clone)
+}
+
+func TestWatchChangesTooManyDirsReturnsResetRequired(t *testing.T) {
+	mock := newMock115Backend()
+	p, _ := newTestPlugin(mock)
+	ctx := context.Background()
+	if err := p.Configure(ctx, map[string]string{"cookie": "UID=1; CID=2; SEID=3"}); err != nil {
+		t.Fatal(err)
+	}
+
+	p.mu.Lock()
+	cursor := p.issueWatchCursorLocked("/", nil)
+	for i := 0; i <= maxWatchDirs; i++ {
+		dir := fmt.Sprintf("/d%d", i)
+		p.listedDirs[dir] = []pluginv2.StorageEntry{}
+	}
+	p.mu.Unlock()
+
+	wc, err := p.WatchChanges(ctx, pluginv2.WatchChangesRequest{RootPath: "/", Cursor: cursor})
+	if err != nil || !wc.ResetRequired {
+		t.Fatalf("expected ResetRequired when baseline exceeds maxWatchDirs, got %+v err=%v", wc, err)
+	}
+	if mock.listCalls.Load() != 0 {
+		t.Fatalf("expected 0 List calls when baseline exceeds maxWatchDirs, got %d", mock.listCalls.Load())
+	}
+}
+
+func TestHealthPostCooldownRecoveryProbe(t *testing.T) {
+	mock := newMock115Backend()
+	mock.dirs["0"] = []driver.File{
+		{FileID: "f1", PickCode: "pc-1", Name: "Movie.mkv", Size: 100},
+	}
+
+	p, now := newTestPlugin(mock)
+	ctx := context.Background()
+	if err := p.Configure(ctx, map[string]string{"cookie": "UID=1; CID=2; SEID=3"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Normal state: Health uses CookieCheck only, not ProbeDir.
+	hl, err := p.Health(ctx)
+	if err != nil || !hl.Healthy || hl.Message != "ready" {
+		t.Fatalf("expected ready, got %+v err=%v", hl, err)
+	}
+	if mock.cookieCalls.Load() != 1 || mock.probeCalls.Load() != 0 {
+		t.Fatalf("expected cookie=1 probe=0, got cookie=%d probe=%d", mock.cookieCalls.Load(), mock.probeCalls.Load())
+	}
+
+	// 2. Trigger WAF 405 via ListDir -> during cooldown Health returns rate_limited with 0 calls.
+	wafErr := errors.New(`<!doctypehtml><html lang="zh-cn"><title>405</title><body><div id="block_message">您的访问被阻断</div></body></html>`)
+	mock.mu.Lock()
+	mock.listErr = wafErr
+	mock.probeErr = wafErr
+	mock.mu.Unlock()
+
+	if _, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/", RemoteRef: "0"}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted, got %v", err)
+	}
+	hl, err = p.Health(ctx)
+	firstReset := now.Add(5 * time.Minute).Unix()
+	if err != nil || hl.Message != "rate_limited" || hl.RateLimitResetUnix != firstReset {
+		t.Fatalf("expected rate_limited until %d, got %+v err=%v", firstReset, hl, err)
+	}
+	if mock.cookieCalls.Load() != 1 || mock.probeCalls.Load() != 0 {
+		t.Fatalf("expected 0 calls during cooldown, got cookie=%d probe=%d", mock.cookieCalls.Load(), mock.probeCalls.Load())
+	}
+
+	// 3. Cooldown expires while WAF still blocks -> Health runs ProbeDir (not CookieCheck) and backs off to 10m.
+	*now = now.Add(5 * time.Minute)
+	hl, err = p.Health(ctx)
+	secondReset := now.Add(10 * time.Minute).Unix()
+	if err != nil || hl.Message != "rate_limited" || hl.RateLimitResetUnix != secondReset {
+		t.Fatalf("expected backoff rate_limited until %d, got %+v err=%v", secondReset, hl, err)
+	}
+	if mock.cookieCalls.Load() != 1 || mock.probeCalls.Load() != 1 {
+		t.Fatalf("expected cookie=1 probe=1 after first cooldown, got cookie=%d probe=%d", mock.cookieCalls.Load(), mock.probeCalls.Load())
+	}
+
+	// 4. Cooldown expires and ProbeDir succeeds -> ready and strikes reset back to 5m on next rate limit.
+	*now = now.Add(10 * time.Minute)
+	mock.mu.Lock()
+	mock.probeErr = nil
+	mock.mu.Unlock()
+	hl, err = p.Health(ctx)
+	if err != nil || hl.Message != "ready" {
+		t.Fatalf("expected ready after successful recovery probe, got %+v err=%v", hl, err)
+	}
+	if mock.cookieCalls.Load() != 1 || mock.probeCalls.Load() != 2 {
+		t.Fatalf("expected cookie=1 probe=2, got cookie=%d probe=%d", mock.cookieCalls.Load(), mock.probeCalls.Load())
+	}
+
+	// Trigger rate limit again -> should reset to initial 5m cooldown (not 20m).
+	if _, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/", RemoteRef: "0"}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted, got %v", err)
+	}
+	hl, err = p.Health(ctx)
+	resetAfterRecovery := now.Add(5 * time.Minute).Unix()
+	if err != nil || hl.Message != "rate_limited" || hl.RateLimitResetUnix != resetAfterRecovery {
+		t.Fatalf("expected initial 5m cooldown %d after recovery, got %+v err=%v", resetAfterRecovery, hl, err)
+	}
+
+	// 5. After cooldown, successful ListDir clears needsRecoveryProbe and caches ready so Health skips ProbeDir.
+	*now = now.Add(5 * time.Minute)
+	mock.mu.Lock()
+	mock.listErr = nil
+	mock.mu.Unlock()
+	if _, err := p.ListDir(ctx, pluginv2.ListDirRequest{Path: "/", RemoteRef: "0"}); err != nil {
+		t.Fatalf("expected ListDir recovery success, got %v", err)
+	}
+	hl, err = p.Health(ctx)
+	if err != nil || hl.Message != "ready" {
+		t.Fatalf("expected ready after successful ListDir, got %+v err=%v", hl, err)
+	}
+	if mock.probeCalls.Load() != 2 {
+		t.Fatalf("expected Health to reuse ready cache after ListDir (probeCalls=2), got %d", mock.probeCalls.Load())
 	}
 }

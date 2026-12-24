@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,17 +18,26 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/wenfer/YiJie-plugins/internal/cloudguard"
 	"github.com/wenfer/YiJie-plugins/sdk/pluginv2"
 )
 
 const (
-	pluginIDPan123   = "pan123-storage"
-	healthCheckTTL   = 5 * time.Minute
-	degradedCheckTTL = 30 * time.Second
-	fidCacheTTL      = 5 * time.Minute
-	rateLimitCoolSec = int64(60)
-	maxWatchDepth    = 16
+	pluginIDPan123    = "pan123-storage"
+	healthCheckTTL    = 5 * time.Minute
+	degradedCheckTTL  = 30 * time.Second
+	fidCacheTTL       = 30 * time.Minute
+	dirPageCacheTTL   = 10 * time.Minute
+	dirFreshCacheTTL  = 30 * time.Second
+	pan123MinInterval = 400 * time.Millisecond
+	pan123MaxJitter   = 200 * time.Millisecond
+	rateLimitInitCool = 3 * time.Minute
+	rateLimitMaxCool  = 30 * time.Minute
+	maxWatchDepth     = 16
+	maxWatchDirs      = 120
 )
+
+var errWatchTreeTooLarge = errors.New("watch tree exceeds max directory limit")
 
 // pluginVersion is injected at link time via -ldflags "-X main.pluginVersion=YY.WW.N".
 var pluginVersion = "dev"
@@ -113,36 +121,49 @@ type healthCacheState struct {
 }
 
 type pan123Plugin struct {
-	mu                 sync.RWMutex
-	clientID           string
-	clientSecret       string
-	rootConfig         string
-	mode               string
-	backend            pan123Backend
-	backendFactory     func(clientID, clientSecret string) (pan123Backend, error)
-	nowFunc            func() time.Time
-	fidCache           map[string]fidCacheEntry
-	dirFIDs            map[string]int64
-	listedDirs         map[string][]pluginv2.StorageEntry
-	listedAt           map[string]time.Time
-	watchCursors       map[string]watchCursorState
-	cursorSeq          uint64
-	healthCache        healthCacheState
-	rateLimitResetUnix int64
+	mu             sync.RWMutex
+	clientID       string
+	clientSecret   string
+	rootConfig     string
+	mode           string
+	backend        pan123Backend
+	backendFactory func(clientID, clientSecret string) (pan123Backend, error)
+	nowFunc        func() time.Time
+	guard          *cloudguard.Guard
+	fidCache       map[string]fidCacheEntry
+	dirFIDs        map[string]int64
+	listedDirs     map[string][]pluginv2.StorageEntry
+	listedAt       map[string]time.Time
+	watchCursors   map[string]watchCursorState
+	cursorSeq      uint64
+	healthCache    healthCacheState
 }
 
 func newPan123Plugin() *pan123Plugin {
-	return &pan123Plugin{
-		rootConfig:     "/",
-		mode:           pluginv2.DeliveryModeRedirect,
-		backendFactory: newHTTPPan123Backend,
-		nowFunc:        time.Now,
-		fidCache:       make(map[string]fidCacheEntry),
-		dirFIDs:        make(map[string]int64),
-		listedDirs:     make(map[string][]pluginv2.StorageEntry),
-		listedAt:       make(map[string]time.Time),
-		watchCursors:   make(map[string]watchCursorState),
+	p := &pan123Plugin{
+		rootConfig:   "/",
+		mode:         pluginv2.DeliveryModeRedirect,
+		nowFunc:      time.Now,
+		fidCache:     make(map[string]fidCacheEntry),
+		dirFIDs:      make(map[string]int64),
+		listedDirs:   make(map[string][]pluginv2.StorageEntry),
+		listedAt:     make(map[string]time.Time),
+		watchCursors: make(map[string]watchCursorState),
 	}
+	p.guard = cloudguard.New(cloudguard.Config{
+		MinInterval:   pan123MinInterval,
+		MaxJitter:     pan123MaxJitter,
+		InitialCool:   rateLimitInitCool,
+		MaxCool:       rateLimitMaxCool,
+		BackoffFactor: 2.0,
+		NowFunc:       p.now,
+	})
+	p.backendFactory = p.newDefaultBackend
+	return p
+}
+
+func (p *pan123Plugin) newDefaultBackend(clientID, clientSecret string) (pan123Backend, error) {
+	return newHTTPPan123BackendWithGuard(clientID, clientSecret, p.guard)
 }
 
 func (p *pan123Plugin) now() time.Time {
@@ -184,10 +205,10 @@ func (p *pan123Plugin) Configure(_ context.Context, cfg map[string]string) error
 	p.listedAt = make(map[string]time.Time)
 	p.watchCursors = make(map[string]watchCursorState)
 	p.healthCache = healthCacheState{}
-	if credsChanged {
-		p.rateLimitResetUnix = 0
-	}
 	p.mu.Unlock()
+	if credsChanged {
+		p.guard.Reset()
+	}
 	return nil
 }
 
@@ -199,7 +220,6 @@ func (p *pan123Plugin) Health(ctx context.Context) (*pluginv2.HealthResponse, er
 	clientID := p.clientID
 	clientSecret := p.clientSecret
 	backend := p.backend
-	resetUnix := p.rateLimitResetUnix
 	cached := p.healthCache
 	p.mu.RUnlock()
 
@@ -210,7 +230,7 @@ func (p *pan123Plugin) Health(ctx context.Context) (*pluginv2.HealthResponse, er
 		}, nil
 	}
 
-	if resetUnix > nowUnix {
+	if resetUnix := p.guard.ResetUnix(); resetUnix > nowUnix {
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -240,11 +260,7 @@ func (p *pan123Plugin) Health(ctx context.Context) (*pluginv2.HealthResponse, er
 	}
 
 	if isRateLimitErr(err) {
-		nextReset := nowUnix + rateLimitCoolSec
-		p.mu.Lock()
-		p.rateLimitResetUnix = nextReset
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
+		nextReset := p.recordRateLimit(err)
 		return &pluginv2.HealthResponse{
 			Healthy:            true,
 			Message:            "rate_limited",
@@ -298,35 +314,50 @@ func (p *pan123Plugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest)
 	var entries []pluginv2.StorageEntry
 	var changeCursor string
 
+	ttl := dirFreshCacheTTL
 	if offset > 0 {
-		p.mu.RLock()
-		if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < fidCacheTTL {
-			if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
-				entries = cachedEntries
+		ttl = dirPageCacheTTL
+	}
+	p.mu.Lock()
+	if cachedAt, ok := p.listedAt[dirPath]; ok && now.Sub(cachedAt) < ttl {
+		if cachedEntries, hasDir := p.listedDirs[dirPath]; hasDir {
+			entries = cachedEntries
+			if offset == 0 {
+				changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 			}
 		}
-		p.mu.RUnlock()
 	}
+	p.mu.Unlock()
 
 	if entries == nil {
-		rootFID, rErr := p.resolveRootFID(ctx, backend, rootConfig)
-		if rErr != nil {
-			return nil, rErr
+		if err := p.checkCooldown(); err != nil {
+			return nil, err
 		}
 
 		relPath := relativeToRootPath(rootConfig, dirPath)
 		var fid int64
-		if rawRef := strings.TrimSpace(req.RemoteRef); rawRef != "" && (strings.TrimSpace(req.Path) == "" || dirPath == "/") {
+		var rootFID int64
+		var hasRootFID bool
+		var rErr error
+		resolvedByRef := false
+		if rawRef := strings.TrimSpace(req.RemoteRef); rawRef != "" {
 			if parsed, pErr := strconv.ParseInt(rawRef, 10, 64); pErr == nil && parsed >= 0 {
 				fid = parsed
-			} else {
-				fid, rErr = p.resolveDirFID(ctx, backend, rootFID, relPath)
+				resolvedByRef = true
+			}
+		}
+		if !resolvedByRef {
+			rootFID, rErr = p.resolveRootFID(ctx, backend, rootConfig)
+			if rErr != nil {
+				return nil, rErr
+			}
+			hasRootFID = true
+			fid, rErr = p.resolveDirFID(ctx, backend, rootFID, relPath)
+			if rErr != nil {
+				return nil, rErr
 			}
 		} else {
-			fid, rErr = p.resolveDirFID(ctx, backend, rootFID, relPath)
-		}
-		if rErr != nil {
-			return nil, rErr
+			rootFID, hasRootFID = p.cachedRootFID(rootConfig)
 		}
 
 		files, lErr := backend.List(ctx, fid)
@@ -343,17 +374,22 @@ func (p *pan123Plugin) ListDir(ctx context.Context, req pluginv2.ListDirRequest)
 		snapshotCopy := append([]pluginv2.StorageEntry(nil), entries...)
 		p.mu.Lock()
 		p.dirFIDs[dirPath] = fid
-		p.fidCache[fidCacheKey(rootFID, relPath)] = fidCacheEntry{fid: fid, expiresAt: now.Add(fidCacheTTL)}
+		if hasRootFID {
+			p.fidCache[fidCacheKey(rootFID, relPath)] = fidCacheEntry{fid: fid, expiresAt: now.Add(fidCacheTTL)}
+		}
 		for _, entry := range entries {
 			if entry.IsDir && entry.RemoteRef != "" {
 				if id, pErr := strconv.ParseInt(entry.RemoteRef, 10, 64); pErr == nil {
-					p.fidCache[fidCacheKey(rootFID, path.Join(relPath, entry.Name))] = fidCacheEntry{fid: id, expiresAt: now.Add(fidCacheTTL)}
+					if hasRootFID {
+						p.fidCache[fidCacheKey(rootFID, path.Join(relPath, entry.Name))] = fidCacheEntry{fid: id, expiresAt: now.Add(fidCacheTTL)}
+					}
 					p.dirFIDs[path.Join(dirPath, entry.Name)] = id
 				}
 			}
 		}
 		p.listedDirs[dirPath] = snapshotCopy
 		p.listedAt[dirPath] = now
+		p.healthCache = healthCacheState{message: "ready", expiresAt: now.Add(healthCheckTTL)}
 		if offset == 0 {
 			changeCursor = p.issueWatchCursorLocked(dirPath, nil)
 		}
@@ -421,9 +457,17 @@ func (p *pan123Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 			HasMore:    hasMore,
 		}, nil
 	}
+	if p.countBaselineDirsLocked(rootPath) > maxWatchDirs {
+		p.mu.Unlock()
+		return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+	}
 	baseline := p.collectBaselineLocked(rootPath)
 	knownRootFID, hasKnownFID := p.dirFIDs[rootPath]
 	p.mu.Unlock()
+
+	if err := p.checkCooldown(); err != nil {
+		return nil, err
+	}
 
 	rootFID, err := p.resolveRootFID(ctx, backend, rootConfig)
 	if err != nil {
@@ -438,6 +482,9 @@ func (p *pan123Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 
 	currentDirs, currentFiles, currentFIDs, err := p.crawlTree(ctx, backend, rootPath, knownRootFID, maxWatchDepth)
 	if err != nil {
+		if errors.Is(err, errWatchTreeTooLarge) {
+			return &pluginv2.WatchChangesResponse{ResetRequired: true}, nil
+		}
 		return nil, err
 	}
 
@@ -493,6 +540,9 @@ func (p *pan123Plugin) WatchChanges(ctx context.Context, req pluginv2.WatchChang
 func (p *pan123Plugin) ResolveStream(ctx context.Context, req pluginv2.ResolveStreamRequest) (*pluginv2.ResolveStreamResponse, error) {
 	backend, _, defaultMode, err := p.authedSnapshot()
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkCooldown(); err != nil {
 		return nil, err
 	}
 
@@ -596,6 +646,26 @@ func relativeToRootPath(rootConfig, dirPath string) string {
 	return normDir
 }
 
+func (p *pan123Plugin) cachedRootFID(rootConfig string) (int64, bool) {
+	if rootConfig == "" || rootConfig == "/" || rootConfig == "0" {
+		return 0, true
+	}
+	if isNumericID(rootConfig) {
+		id, err := strconv.ParseInt(rootConfig, 10, 64)
+		if err == nil && id >= 0 {
+			return id, true
+		}
+	}
+	now := p.now()
+	p.mu.RLock()
+	cached, ok := p.fidCache[fidCacheKey(0, normalizeRemotePath(rootConfig))]
+	p.mu.RUnlock()
+	if ok && now.Before(cached.expiresAt) {
+		return cached.fid, true
+	}
+	return 0, false
+}
+
 func (p *pan123Plugin) resolveRootFID(ctx context.Context, backend pan123Backend, rootConfig string) (int64, error) {
 	if rootConfig == "" || rootConfig == "/" || rootConfig == "0" {
 		return 0, nil
@@ -643,6 +713,9 @@ func (p *pan123Plugin) resolveDirFID(ctx context.Context, backend pan123Backend,
 			continue
 		}
 
+		if err := p.checkCooldown(); err != nil {
+			return 0, err
+		}
 		entries, err := backend.List(ctx, curFID)
 		if err != nil {
 			return 0, p.classifyErr(fmt.Sprintf("定位目录 %q 失败", normPath), err)
@@ -697,6 +770,9 @@ func (p *pan123Plugin) crawlTree(
 		if ctx.Err() != nil {
 			return nil, nil, nil, status.FromContextError(ctx.Err()).Err()
 		}
+		if err := p.checkCooldown(); err != nil {
+			return nil, nil, nil, err
+		}
 		cur := queue[0]
 		queue = queue[1:]
 
@@ -715,6 +791,9 @@ func (p *pan123Plugin) crawlTree(
 					childPath := path.Join(cur.path, entry.Name)
 					if !visited[childPath] {
 						visited[childPath] = true
+						if len(visited) > maxWatchDirs {
+							return nil, nil, nil, errWatchTreeTooLarge
+						}
 						queue = append(queue, queueItem{
 							path:  childPath,
 							fid:   f.FileID,
@@ -732,6 +811,16 @@ func (p *pan123Plugin) crawlTree(
 		dirs[cur.path] = dirEntries
 	}
 	return dirs, files, fids, nil
+}
+
+func (p *pan123Plugin) countBaselineDirsLocked(rootPath string) int {
+	count := 0
+	for dirPath := range p.listedDirs {
+		if pathWithinRoot(dirPath, rootPath) {
+			count++
+		}
+	}
+	return count
 }
 
 func (p *pan123Plugin) collectBaselineLocked(rootPath string) map[string]pluginv2.StorageEntry {
@@ -761,6 +850,7 @@ func (p *pan123Plugin) replaceListedSubtreeLocked(
 	for dirPath := range p.listedDirs {
 		if pathWithinRoot(dirPath, rootPath) {
 			delete(p.listedDirs, dirPath)
+			delete(p.listedAt, dirPath)
 		}
 	}
 	for dirPath := range p.dirFIDs {
@@ -808,6 +898,34 @@ func (p *pan123Plugin) consumeWatchPendingLocked(rootPath string, changes []plug
 	return changes, nextCursor, false
 }
 
+func (p *pan123Plugin) checkCooldown() error {
+	if err := p.guard.CheckCooldown(); err != nil {
+		var rlErr *cloudguard.RateLimitError
+		var resetUnix int64
+		if errors.As(err, &rlErr) {
+			resetUnix = rlErr.ResetUnix
+		}
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("123 云盘", resetUnix, p.now()))
+	}
+	return nil
+}
+
+func (p *pan123Plugin) recordRateLimit(err error) int64 {
+	now := p.now()
+	var rlErr *cloudguard.RateLimitError
+	if errors.As(err, &rlErr) && rlErr.ResetUnix > now.Unix() {
+		p.mu.Lock()
+		p.healthCache = healthCacheState{}
+		p.mu.Unlock()
+		return rlErr.ResetUnix
+	}
+	resetUnix := p.guard.TripRateLimit(0)
+	p.mu.Lock()
+	p.healthCache = healthCacheState{}
+	p.mu.Unlock()
+	return resetUnix
+}
+
 func (p *pan123Plugin) classifyErr(prefix string, err error) error {
 	if err == nil {
 		return nil
@@ -816,12 +934,8 @@ func (p *pan123Plugin) classifyErr(prefix string, err error) error {
 		return err
 	}
 	if isRateLimitErr(err) {
-		now := p.now()
-		p.mu.Lock()
-		p.rateLimitResetUnix = now.Unix() + rateLimitCoolSec
-		p.healthCache = healthCacheState{}
-		p.mu.Unlock()
-		return status.Error(codes.ResourceExhausted, "123 云盘请求过于频繁，请稍后重试")
+		resetUnix := p.recordRateLimit(err)
+		return status.Error(codes.ResourceExhausted, cloudguard.FormatCooldownMessage("123 云盘", resetUnix, p.now()))
 	}
 	if isAuthErr(err) {
 		now := p.now()
@@ -846,26 +960,15 @@ func isRateLimitErr(err error) bool {
 	if errors.Is(err, errPan123RateLimit) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "429") || strings.Contains(msg, "too many") || strings.Contains(msg, "频繁")
+	return cloudguard.IsRateLimitError(err)
 }
 
 func isAuthErr(err error) bool {
 	return err != nil && errors.Is(err, errPan123Auth)
 }
 
-var (
-	urlQueryRe    = regexp.MustCompile(`(https?://[^\s"'<>?]+)\?[^\s"'<>]*`)
-	secretParamRe = regexp.MustCompile(`(?i)\b(clientSecret|accessToken|token|auth_key)=[^&\s;"'<>]+`)
-)
-
 func sanitizeErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := urlQueryRe.ReplaceAllString(err.Error(), `$1?[redacted]`)
-	msg = secretParamRe.ReplaceAllString(msg, `$1=[redacted]`)
-	return msg
+	return cloudguard.SanitizeError(err, "clientSecret", "accessToken", "token", "auth_key")
 }
 
 func pan123FileToStorageEntry(dirPath string, f pan123File) pluginv2.StorageEntry {

@@ -26,6 +26,12 @@
 | Aria2 | `aria2-transfer` | `transfer` | `magnet`、`torrent+base64`、`http`、`https` | 连接 Aria2 接收下载任务，完成后自动入库 | [plugins/downloader/aria2](plugins/downloader/aria2) |
 | CloudDrive2 | `cd2-transfer` | `transfer` | `magnet`、`ed2k`、`http`、`https`、`ftp`、`thunder` | 连接 CloudDrive2 提交云下载任务，完成后自动入库 | [plugins/downloader/cd2](plugins/downloader/cd2) |
 
+### 封面与视觉（`artwork`）
+
+| 插件 | ID | 能力槽位 | 支持协议 | 说明 | 文档 |
+|---|---|---|---|---|---|
+| 媒体库封面生成 | `covergen-artwork` | `artwork` | — | 根据影视海报和标题生成多种风格的媒体库封面 | [plugins/artwork/covergen](plugins/artwork/covergen) |
+
 ## 安装与使用
 
 1. 前往本仓库 [Releases](https://github.com/wenfer/YiJie-plugins/releases) 下载对应平台安装包（支持 `linux/amd64` 与 `linux/arm64`，可用 `SHA256SUMS.txt` 校验完整性）。
@@ -72,6 +78,8 @@ make clean
 │   ├── dlutil/                 # 下载器插件共用工具（路径映射、影片过滤、磁力/种子哈希解析）
 │   └── grpcweb/                # 轻量 gRPC-Web 协议客户端
 ├── plugins/
+│   ├── artwork/
+│   │   └── covergen/           # 媒体库封面生成插件（内置开源中文字体与 6 套封面风格）
 │   ├── datasource/
 │   │   ├── alipan/             # 阿里云盘插件
 │   │   ├── guangya/            # 光鸭云盘插件

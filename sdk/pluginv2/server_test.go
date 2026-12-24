@@ -170,6 +170,33 @@ func (p *fullTestPlugin) CancelTransfer(_ context.Context, req CancelTransferReq
 	}, nil
 }
 
+func (p *fullTestPlugin) ListCoverStyles(_ context.Context, _ ListCoverStylesRequest) (*ListCoverStylesResponse, error) {
+	return &ListCoverStylesResponse{
+		Styles: []CoverStyle{{
+			ID:                 "poster-collage",
+			Name:               "影院拼贴",
+			RecommendedPosters: 4,
+			DefaultWidth:       1280,
+			DefaultHeight:      720,
+		}},
+	}, nil
+}
+
+func (p *fullTestPlugin) GenerateCover(_ context.Context, req GenerateCoverRequest) (*GenerateCoverResponse, error) {
+	styleID := req.StyleID
+	if styleID == "" {
+		styleID = "poster-collage"
+	}
+	return &GenerateCoverResponse{
+		ImageBase64: "iVBORw0KGgo=",
+		ContentType: "image/png",
+		Width:       1280,
+		Height:      720,
+		StyleID:     styleID,
+		AccentColor: "#E5A93C",
+	}, nil
+}
+
 type storageOnlyPlugin struct{}
 
 func (storageOnlyPlugin) Configure(context.Context, map[string]string) error { return nil }
@@ -229,7 +256,7 @@ func TestUDSFullFourSlotRoundTrip(t *testing.T) {
 		t.Fatalf("expected invalid config rejected")
 	}
 	hs, err := cli.Handshake(ctx, HandshakeRequest{CoreVersion: "2.0.0", ContractVersion: ContractVersion, Config: map[string]string{"ok": "1"}})
-	if err != nil || hs.PluginID != m.ID || hs.ContractVersion != ContractVersion || len(hs.Capabilities) != 5 {
+	if err != nil || hs.PluginID != m.ID || hs.ContractVersion != ContractVersion || len(hs.Capabilities) != 6 {
 		t.Fatalf("unexpected handshake response: %+v err=%v", hs, err)
 	}
 
@@ -307,6 +334,16 @@ func TestUDSFullFourSlotRoundTrip(t *testing.T) {
 	if err != nil || !ct.Canceled || ct.State != TransferStateCanceled {
 		t.Fatalf("CancelTransfer failed: %+v err=%v", ct, err)
 	}
+
+	// Slot 5: ArtworkPlugin.
+	styles, err := cli.ListCoverStyles(ctx, ListCoverStylesRequest{})
+	if err != nil || len(styles.Styles) != 1 || styles.Styles[0].ID != "poster-collage" {
+		t.Fatalf("ListCoverStyles failed: %+v err=%v", styles, err)
+	}
+	cover, err := cli.GenerateCover(ctx, GenerateCoverRequest{LibraryName: "精选电影"})
+	if err != nil || cover.ContentType != "image/png" || cover.StyleID != "poster-collage" {
+		t.Fatalf("GenerateCover failed: %+v err=%v", cover, err)
+	}
 }
 
 func TestOrthogonalSlotEnforcement(t *testing.T) {
@@ -345,6 +382,9 @@ func TestOrthogonalSlotEnforcement(t *testing.T) {
 
 	if _, err := cli.ResolveCandidates(ctx, ResolveCandidatesRequest{Title: "Dune"}); status.Code(err) != codes.Unimplemented {
 		t.Fatalf("expected Unimplemented for undeclared resolver slot, got: %v", err)
+	}
+	if _, err := cli.ListCoverStyles(ctx, ListCoverStylesRequest{}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("expected Unimplemented for undeclared artwork slot, got: %v", err)
 	}
 	if _, err := cli.QRAuthStart(ctx, QRAuthStartRequest{}); status.Code(err) != codes.Unimplemented {
 		t.Fatalf("expected Unimplemented for undeclared auth.qrcode, got: %v", err)

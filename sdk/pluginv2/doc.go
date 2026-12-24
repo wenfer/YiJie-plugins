@@ -8,6 +8,7 @@
 //   - StoragePlugin   (CapabilityStorage = "storage"): directory listing, change feed, stream resolution
 //   - ResolverPlugin  (CapabilityResolver = "resolver"): release/candidate lookup
 //   - TransferPlugin  (CapabilityTransfer = "transfer"): torrent/cloud transfer & local artifact reporting
+//   - ArtworkPlugin   (CapabilityArtwork = "artwork"): stylized media library cover generation
 //   - QRAuthPlugin    (CapabilityQRAuth = "auth.qrcode"): QR login session & poll
 //
 // Outbound HTTP requests must use HTTPClient or HTTPClientWithPermissions so traffic traverses

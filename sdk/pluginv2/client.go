@@ -19,8 +19,13 @@ func Dial(target string, extraOpts ...grpc.DialOption) (*Client, error) {
 	if strings.HasPrefix(t, "/") {
 		t = "unix://" + t
 	}
+	const defaultMaxMsgSize = 16 << 20
 	opts := []grpc.DialOption{
-		grpc.WithDefaultCallOptions(grpc.CallContentSubtype("json")),
+		grpc.WithDefaultCallOptions(
+			grpc.CallContentSubtype("json"),
+			grpc.MaxCallRecvMsgSize(defaultMaxMsgSize),
+			grpc.MaxCallSendMsgSize(defaultMaxMsgSize),
+		),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	}
 	opts = append(opts, extraOpts...)
@@ -140,5 +145,21 @@ func (c *Client) GetTransferStatus(ctx context.Context, req GetTransferStatusReq
 func (c *Client) CancelTransfer(ctx context.Context, req CancelTransferRequest) (*CancelTransferResponse, error) {
 	out := new(CancelTransferResponse)
 	err := c.conn.Invoke(ctx, "/"+TransferServiceName+"/CancelTransfer", &req, out, grpc.CallContentSubtype("json"))
+	return out, err
+}
+
+// -----------------------------------------------------------------------------
+// ArtworkPlugin
+// -----------------------------------------------------------------------------
+
+func (c *Client) ListCoverStyles(ctx context.Context, req ListCoverStylesRequest) (*ListCoverStylesResponse, error) {
+	out := new(ListCoverStylesResponse)
+	err := c.conn.Invoke(ctx, "/"+ArtworkServiceName+"/ListCoverStyles", &req, out, grpc.CallContentSubtype("json"))
+	return out, err
+}
+
+func (c *Client) GenerateCover(ctx context.Context, req GenerateCoverRequest) (*GenerateCoverResponse, error) {
+	out := new(GenerateCoverResponse)
+	err := c.conn.Invoke(ctx, "/"+ArtworkServiceName+"/GenerateCover", &req, out, grpc.CallContentSubtype("json"))
 	return out, err
 }

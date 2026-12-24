@@ -12,6 +12,7 @@
   - `CapabilityStorage = "storage"`
   - `CapabilityResolver = "resolver"`
   - `CapabilityTransfer = "transfer"`
+  - `CapabilityArtwork = "artwork"`
   - `CapabilityQRAuth = "auth.qrcode"`
 - **交付与流模式**：
   - `DeliveryModeRedirect = "redirect"`、`DeliveryModeProxy = "proxy"`
@@ -95,11 +96,19 @@ type QRAuthPlugin interface {
 }
 ```
 
+### `ArtworkPlugin`（`CapabilityArtwork`）
+```go
+type ArtworkPlugin interface {
+	ListCoverStyles(ctx context.Context, req ListCoverStylesRequest) (*ListCoverStylesResponse, error)
+	GenerateCover(ctx context.Context, req GenerateCoverRequest) (*GenerateCoverResponse, error)
+}
+```
+
 ---
 
 ## 4. 运行时、客户端与测试辅助
 
-- `Serve(manifest Manifest, impl CorePlugin) error` / `ServeArgs(manifest Manifest, impl CorePlugin, args []string, stdout io.Writer) error`：处理 `--print-manifest` 与 `--socket`（或 `YIJIE_PLUGIN_SOCKET`），监听 UDS/TCP 并处理优雅退出信号。
+- `Serve(manifest Manifest, impl CorePlugin) error` / `ServeArgs(manifest Manifest, impl CorePlugin, args []string, stdout io.Writer) error`：处理 `--print-manifest` 与 `--socket`（或 `YIJIE_PLUGIN_SOCKET`），监听 UDS/TCP 并处理 SIGINT/SIGTERM 退出信号。
 - `NewServer(manifest Manifest, impl CorePlugin, opts ...grpc.ServerOption) (*grpc.Server, error)`：校验 `Manifest` 并仅注册已声明且已实现的槽位服务。
 - `Dial(target string, extraOpts ...grpc.DialOption) (*Client, error)`：连接 UDS 或 TCP 插件服务端，提供全部对应类型安全的调用方法。
 - `HTTPClient(timeout ...time.Duration) *http.Client` / `HTTPClientWithPermissions(perms Permissions, timeout ...time.Duration) *http.Client`：自动通过 `YIJIE_OUTBOUND_PROXY_SOCK` 出站并在客户端与重定向阶段执行 `network_domains` 白名单拦截。

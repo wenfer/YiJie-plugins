@@ -17,6 +17,7 @@ func validV2Manifest() Manifest {
 			CapabilityStorage,
 			CapabilityResolver,
 			CapabilityTransfer,
+			CapabilityArtwork,
 			CapabilityQRAuth,
 		},
 		ConfigSchema: []ConfigField{
@@ -80,6 +81,7 @@ func TestValidateManifestStrictV2(t *testing.T) {
 		{CapabilityStorage},
 		{CapabilityResolver},
 		{CapabilityTransfer},
+		{CapabilityArtwork},
 		{CapabilityStorage, CapabilityQRAuth},
 	} {
 		m := base

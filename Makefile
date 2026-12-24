@@ -1,4 +1,4 @@
-.PHONY: all build cross-build test vet package-openlist package-pan115 package-pan123 package-alipan package-pikpak package-guangya package-halalcloud package-quark package-qbittorrent package-transmission package-aria2 package-cd2 package-all clean
+.PHONY: all build cross-build test vet package-openlist package-pan115 package-pan123 package-alipan package-pikpak package-guangya package-halalcloud package-quark package-qbittorrent package-transmission package-aria2 package-cd2 package-covergen package-all clean
 
 VERSION ?= $(shell TZ=Asia/Shanghai date +%g.%V).1
 LDFLAGS := -s -w -X main.pluginVersion=$(VERSION)
@@ -19,6 +19,7 @@ build:
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/transmission-plugin ./plugins/downloader/transmission
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin ./plugins/downloader/aria2
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/cd2-plugin ./plugins/downloader/cd2
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/covergen-plugin ./plugins/artwork/covergen
 
 cross-build:
 	@mkdir -p bin
@@ -46,6 +47,8 @@ cross-build:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/aria2-plugin-linux-arm64 ./plugins/downloader/aria2
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/cd2-plugin-linux-amd64 ./plugins/downloader/cd2
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/cd2-plugin-linux-arm64 ./plugins/downloader/cd2
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/covergen-plugin-linux-amd64 ./plugins/artwork/covergen
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/covergen-plugin-linux-arm64 ./plugins/artwork/covergen
 
 test:
 	go test -race -count=1 ./...
@@ -173,7 +176,17 @@ package-cd2:
 	tar -czf dist/yijie-cd2-transfer-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json cd2-plugin
 	rm -f dist/manifest.json dist/cd2-plugin
 
-package-all: package-openlist package-pan115 package-pan123 package-alipan package-pikpak package-guangya package-halalcloud package-quark package-qbittorrent package-transmission package-aria2 package-cd2
+package-covergen:
+	@mkdir -p dist bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/covergen-plugin ./plugins/artwork/covergen
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/covergen-plugin-arm64 ./plugins/artwork/covergen
+	go run -ldflags "$(LDFLAGS)" ./plugins/artwork/covergen --print-manifest > dist/manifest.json
+	tar -czf dist/yijie-covergen-artwork-$(VERSION)-linux-amd64.tar.gz -C dist manifest.json -C ../bin covergen-plugin
+	cp bin/covergen-plugin-arm64 dist/covergen-plugin
+	tar -czf dist/yijie-covergen-artwork-$(VERSION)-linux-arm64.tar.gz -C dist manifest.json covergen-plugin
+	rm -f dist/manifest.json dist/covergen-plugin
+
+package-all: package-openlist package-pan115 package-pan123 package-alipan package-pikpak package-guangya package-halalcloud package-quark package-qbittorrent package-transmission package-aria2 package-cd2 package-covergen
 	go run ./cmd/gen-registry -dir dist -release "$(VERSION)" -out dist/registry.json -sums dist/SHA256SUMS.txt
 
 clean:

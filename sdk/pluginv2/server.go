@@ -312,6 +312,45 @@ var transferServiceDesc = grpc.ServiceDesc{
 	},
 }
 
+type artworkServerAdapter struct {
+	impl ArtworkPlugin
+}
+
+func (a *artworkServerAdapter) ListCoverStyles(ctx context.Context, req *ListCoverStylesRequest) (*ListCoverStylesResponse, error) {
+	return a.impl.ListCoverStyles(ctx, *req)
+}
+
+func (a *artworkServerAdapter) GenerateCover(ctx context.Context, req *GenerateCoverRequest) (*GenerateCoverResponse, error) {
+	return a.impl.GenerateCover(ctx, *req)
+}
+
+var artworkServiceDesc = grpc.ServiceDesc{
+	ServiceName: ArtworkServiceName,
+	HandlerType: (*any)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ListCoverStyles",
+			Handler: func(srv any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+				in := new(ListCoverStylesRequest)
+				if err := dec(in); err != nil {
+					return nil, err
+				}
+				return srv.(*artworkServerAdapter).ListCoverStyles(ctx, in)
+			},
+		},
+		{
+			MethodName: "GenerateCover",
+			Handler: func(srv any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+				in := new(GenerateCoverRequest)
+				if err := dec(in); err != nil {
+					return nil, err
+				}
+				return srv.(*artworkServerAdapter).GenerateCover(ctx, in)
+			},
+		},
+	},
+}
+
 // -----------------------------------------------------------------------------
 // Server Construction & Runner
 // -----------------------------------------------------------------------------
@@ -371,7 +410,22 @@ func NewServer(manifest Manifest, impl CorePlugin, opts ...grpc.ServerOption) (*
 		trImpl = tr
 	}
 
-	serverOpts := append([]grpc.ServerOption{grpc.ForceServerCodec(jsonCodec{})}, opts...)
+	var artImpl ArtworkPlugin
+	if HasCapability(manifest.Capabilities, CapabilityArtwork) {
+		art, ok := impl.(ArtworkPlugin)
+		if !ok {
+			return nil, fmt.Errorf("manifest declares capability %q but plugin does not implement ArtworkPlugin", CapabilityArtwork)
+		}
+		artImpl = art
+	}
+
+	const defaultMaxMsgSize = 16 << 20
+	serverOpts := []grpc.ServerOption{
+		grpc.ForceServerCodec(jsonCodec{}),
+		grpc.MaxRecvMsgSize(defaultMaxMsgSize),
+		grpc.MaxSendMsgSize(defaultMaxMsgSize),
+	}
+	serverOpts = append(serverOpts, opts...)
 	srv := grpc.NewServer(serverOpts...)
 	srv.RegisterService(&coreServiceDesc, &coreServerAdapter{
 		manifest: manifest,
@@ -389,6 +443,9 @@ func NewServer(manifest Manifest, impl CorePlugin, opts ...grpc.ServerOption) (*
 	}
 	if trImpl != nil {
 		srv.RegisterService(&transferServiceDesc, &transferServerAdapter{impl: trImpl})
+	}
+	if artImpl != nil {
+		srv.RegisterService(&artworkServiceDesc, &artworkServerAdapter{impl: artImpl})
 	}
 	return srv, nil
 }

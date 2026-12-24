@@ -21,6 +21,7 @@ const (
 	CapabilityStorage  = "storage"
 	CapabilityResolver = "resolver"
 	CapabilityTransfer = "transfer"
+	CapabilityArtwork  = "artwork"
 	CapabilityQRAuth   = "auth.qrcode"
 )
 
@@ -29,6 +30,7 @@ var knownCapabilities = map[string]bool{
 	CapabilityStorage:  true,
 	CapabilityResolver: true,
 	CapabilityTransfer: true,
+	CapabilityArtwork:  true,
 	CapabilityQRAuth:   true,
 }
 
@@ -37,6 +39,7 @@ var functionalCapabilities = map[string]bool{
 	CapabilityStorage:  true,
 	CapabilityResolver: true,
 	CapabilityTransfer: true,
+	CapabilityArtwork:  true,
 }
 
 // IsKnownCapability reports whether capName is a valid yijie.plugin.v2 capability.
@@ -131,7 +134,7 @@ func ValidateManifest(m Manifest) error {
 		return fmt.Errorf("invalid entrypoint %q", m.Entrypoint)
 	}
 	if len(m.Capabilities) == 0 {
-		return errors.New("manifest must declare at least one capability slot (catalog, storage, resolver, transfer)")
+		return errors.New("manifest must declare at least one capability slot (catalog, storage, resolver, transfer, artwork)")
 	}
 
 	seenCaps := make(map[string]bool, len(m.Capabilities))
@@ -139,7 +142,7 @@ func ValidateManifest(m Manifest) error {
 	for _, rawCap := range m.Capabilities {
 		c := strings.ToLower(strings.TrimSpace(rawCap))
 		if !knownCapabilities[c] {
-			return fmt.Errorf("unknown or unsupported capability %q (allowed: catalog, storage, resolver, transfer, auth.qrcode)", rawCap)
+			return fmt.Errorf("unknown or unsupported capability %q (allowed: catalog, storage, resolver, transfer, artwork, auth.qrcode)", rawCap)
 		}
 		if seenCaps[c] {
 			return fmt.Errorf("duplicate capability %q in manifest", rawCap)
@@ -150,7 +153,7 @@ func ValidateManifest(m Manifest) error {
 		}
 	}
 	if !hasFunctionalSlot {
-		return errors.New("manifest must declare at least one functional slot (catalog, storage, resolver, transfer)")
+		return errors.New("manifest must declare at least one functional slot (catalog, storage, resolver, transfer, artwork)")
 	}
 
 	seenSchemes := make(map[string]bool, len(m.TransferSchemes))

@@ -9,6 +9,7 @@ const (
 	StorageServiceName  = "yijie.plugin.v2.StoragePlugin"
 	ResolverServiceName = "yijie.plugin.v2.ResolverPlugin"
 	TransferServiceName = "yijie.plugin.v2.TransferPlugin"
+	ArtworkServiceName  = "yijie.plugin.v2.ArtworkPlugin"
 )
 
 const (
@@ -350,6 +351,64 @@ type CancelTransferResponse struct {
 }
 
 // -----------------------------------------------------------------------------
+// ArtworkPlugin RPC Messages
+// -----------------------------------------------------------------------------
+
+type CoverStyleOption struct {
+	Key         string   `json:"key"`
+	Label       string   `json:"label"`
+	Type        string   `json:"type"` // "string", "number", "bool", "select"
+	Default     string   `json:"default,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Options     []string `json:"options,omitempty"`
+}
+
+type CoverStyle struct {
+	ID                 string             `json:"id"`
+	Name               string             `json:"name"`
+	Description        string             `json:"description,omitempty"`
+	RecommendedPosters int32              `json:"recommended_posters,omitempty"`
+	DefaultWidth       int32              `json:"default_width,omitempty"`
+	DefaultHeight      int32              `json:"default_height,omitempty"`
+	Options            []CoverStyleOption `json:"options,omitempty"`
+}
+
+type ListCoverStylesRequest struct{}
+
+type ListCoverStylesResponse struct {
+	Styles []CoverStyle `json:"styles"`
+}
+
+type CoverPosterInput struct {
+	URL         string            `json:"url,omitempty"`
+	ImageBase64 string            `json:"image_base64,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+}
+
+type GenerateCoverRequest struct {
+	LibraryName string             `json:"library_name"`
+	Subtitle    string             `json:"subtitle,omitempty"`
+	Badge       string             `json:"badge,omitempty"`
+	StyleID     string             `json:"style_id,omitempty"`
+	Posters     []CoverPosterInput `json:"posters,omitempty"`
+	Width       int32              `json:"width,omitempty"`
+	Height      int32              `json:"height,omitempty"`
+	AccentColor string             `json:"accent_color,omitempty"`
+	Format      string             `json:"format,omitempty"`
+	Options     map[string]string  `json:"options,omitempty"`
+}
+
+type GenerateCoverResponse struct {
+	ImageBase64 string            `json:"image_base64"`
+	ContentType string            `json:"content_type"`
+	Width       int32             `json:"width"`
+	Height      int32             `json:"height"`
+	StyleID     string            `json:"style_id"`
+	AccentColor string            `json:"accent_color,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// -----------------------------------------------------------------------------
 // Plugin Author Interfaces
 // -----------------------------------------------------------------------------
 
@@ -389,4 +448,10 @@ type TransferPlugin interface {
 	SubmitTransfer(ctx context.Context, req SubmitTransferRequest) (*SubmitTransferResponse, error)
 	GetTransferStatus(ctx context.Context, req GetTransferStatusRequest) (*GetTransferStatusResponse, error)
 	CancelTransfer(ctx context.Context, req CancelTransferRequest) (*CancelTransferResponse, error)
+}
+
+// ArtworkPlugin implements the "artwork" capability slot.
+type ArtworkPlugin interface {
+	ListCoverStyles(ctx context.Context, req ListCoverStylesRequest) (*ListCoverStylesResponse, error)
+	GenerateCover(ctx context.Context, req GenerateCoverRequest) (*GenerateCoverResponse, error)
 }

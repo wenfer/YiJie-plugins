@@ -93,10 +93,20 @@ func TestGenerateRegistryAndSums(t *testing.T) {
 		Capabilities:    []string{pluginv2.CapabilityTransfer},
 		TransferSchemes: []string{"magnet"},
 	}
+	coverManifest := pluginv2.Manifest{
+		ID:              "covergen-artwork",
+		Name:            "媒体库封面生成",
+		Version:         "26.50.2",
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "covergen-plugin",
+		Description:     "媒体库封面生成",
+		Capabilities:    []string{pluginv2.CapabilityArtwork},
+	}
 
 	amdSHA, amdSize := buildTestPluginArchive(t, dir, "yijie-pan115-storage-26.50.2-linux-amd64.tar.gz", panManifest)
 	armSHA, armSize := buildTestPluginArchive(t, dir, "yijie-pan115-storage-26.50.2-linux-arm64.tar.gz", panManifest)
 	ariaSHA, ariaSize := buildTestPluginArchive(t, dir, "yijie-aria2-transfer-26.50.2-linux-amd64.tar.gz", ariaManifest)
+	coverSHA, coverSize := buildTestPluginArchive(t, dir, "yijie-covergen-artwork-26.50.2-linux-amd64.tar.gz", coverManifest)
 
 	outPath := filepath.Join(dir, "registry.json")
 	sumsPath := filepath.Join(dir, "SHA256SUMS.txt")
@@ -118,12 +128,12 @@ func TestGenerateRegistryAndSums(t *testing.T) {
 	if reg.SchemaVersion != 1 || reg.Release != "26.50.2" || reg.GeneratedAt != "2026-12-11T06:30:00Z" {
 		t.Fatalf("unexpected header: %+v", reg)
 	}
-	if len(reg.Plugins) != 2 {
-		t.Fatalf("expected 2 plugins, got %d", len(reg.Plugins))
+	if len(reg.Plugins) != 3 {
+		t.Fatalf("expected 3 plugins, got %d", len(reg.Plugins))
 	}
-	// Sorted by ID ascending: aria2-transfer before pan115-storage.
-	if reg.Plugins[0].ID != "aria2-transfer" || reg.Plugins[1].ID != "pan115-storage" {
-		t.Fatalf("unexpected plugin order: %+v, %+v", reg.Plugins[0].ID, reg.Plugins[1].ID)
+	// Sorted by ID ascending: aria2-transfer, covergen-artwork, pan115-storage.
+	if reg.Plugins[0].ID != "aria2-transfer" || reg.Plugins[1].ID != "covergen-artwork" || reg.Plugins[2].ID != "pan115-storage" {
+		t.Fatalf("unexpected plugin order: %+v, %+v, %+v", reg.Plugins[0].ID, reg.Plugins[1].ID, reg.Plugins[2].ID)
 	}
 
 	aria := reg.Plugins[0]
@@ -137,7 +147,18 @@ func TestGenerateRegistryAndSums(t *testing.T) {
 		t.Fatalf("unexpected aria asset: %+v", a)
 	}
 
-	pan := reg.Plugins[1]
+	cover := reg.Plugins[1]
+	if cover.Category != CategoryArtwork {
+		t.Fatalf("unexpected covergen category: %s", cover.Category)
+	}
+	if cover.Homepage != "https://github.com/wenfer/YiJie-plugins/tree/main/plugins/artwork/covergen" {
+		t.Fatalf("unexpected covergen homepage: %s", cover.Homepage)
+	}
+	if a := cover.Assets["linux/amd64"]; a.SHA256 != coverSHA || a.Size != coverSize {
+		t.Fatalf("unexpected covergen asset: %+v", a)
+	}
+
+	pan := reg.Plugins[2]
 	if pan.Category != CategoryDatasource {
 		t.Fatalf("unexpected pan category: %s", pan.Category)
 	}

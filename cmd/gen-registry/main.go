@@ -25,9 +25,10 @@ const (
 	schemaVersion       = 1
 	maxManifestReadSize = 1 << 20
 
-	// CategoryDatasource and CategoryDownloader classify plugins in registry.json.
+	// CategoryDatasource, CategoryDownloader, and CategoryArtwork classify plugins in registry.json.
 	CategoryDatasource = "datasource"
 	CategoryDownloader = "downloader"
+	CategoryArtwork    = "artwork"
 )
 
 type Registry struct {
@@ -71,6 +72,7 @@ var pluginHomepageDirs = map[string]string{
 	"transmission-transfer": "plugins/downloader/transmission",
 	"aria2-transfer":        "plugins/downloader/aria2",
 	"cd2-transfer":          "plugins/downloader/cd2",
+	"covergen-artwork":      "plugins/artwork/covergen",
 }
 
 func main() {
@@ -235,6 +237,9 @@ func deriveCategory(capabilities []string) string {
 	}
 	if pluginv2.HasCapability(capabilities, pluginv2.CapabilityTransfer) {
 		return CategoryDownloader
+	}
+	if pluginv2.HasCapability(capabilities, pluginv2.CapabilityArtwork) {
+		return CategoryArtwork
 	}
 	return ""
 }

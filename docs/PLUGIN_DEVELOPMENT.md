@@ -14,6 +14,7 @@ YiJie 采用进程级沙箱与基于 Unix Domain Socket（JSON-encoded gRPC）�
 | `CapabilityStorage` (`"storage"`) | `StoragePlugin` | `ListDir` / `WatchChanges` / `ResolveStream` | 云盘 / OpenList 等存储挂载与直链/中转解析 |
 | `CapabilityResolver` (`"resolver"`) | `ResolverPlugin` | `ResolveCandidates` | 站内搜索、PT/BT 索引、字幕与种子资源解析 |
 | `CapabilityTransfer` (`"transfer"`) | `TransferPlugin` | `SubmitTransfer` / `GetTransferStatus` / `CancelTransfer` | 下载器（qBittorrent / Transmission / Aria2）或云盘离线转存 |
+| `CapabilityArtwork` (`"artwork"`) | `ArtworkPlugin` | `ListCoverStyles` / `GenerateCover` | 媒体库特效封面渲染与视觉风格封装 |
 | `CapabilityQRAuth` (`"auth.qrcode"`) | `QRAuthPlugin` | `QRAuthStart` / `QRAuthPoll` | 可选扩展能力：扫码登录并在确认后持久化敏感配置 |
 
 > **强约束**：`pluginv2.NewServer` 在启动时会校验证书声明的 `Capabilities` 是否均已在实现结构体上实现（例如声明 `"transfer"` 必须实现 `TransferPlugin`），未实现会直接拒绝启动；未在 Manifest 中声明的能力 RPC 会返回 `codes.Unimplemented`。
